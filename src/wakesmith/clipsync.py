@@ -184,7 +184,7 @@ def describe(r: dict) -> str:
     if r.get("takes"):
         s += f"; {r['takes']} take{'s' if r['takes'] > 1 else ''} recorded on a device (into Record here)"
     if r.get("takes_refused"):
-        s += f"; {r['takes_refused']} take(s) left out (silent, too short or too long)"
+        s += f"; {r['takes_refused']} take(s) left out (silent, too short or too long, or a call another device recorded in the other role)"
     if r.get("unreadable"):
         s += f"; {r['unreadable']} unreadable (left out, tried again next time)"
     if r.get("left"):

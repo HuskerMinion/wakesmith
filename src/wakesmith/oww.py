@@ -587,9 +587,15 @@ def train(p: Project, log=print, device: str = "tf") -> Path:
     )
     out = p.path("oww", "model")
     out.mkdir(parents=True, exist_ok=True)
+    # the record of what the model learned from goes first and comes back last: a run stopped while
+    # the model is written leaves no record (unknown), never the old one beside a new model
+    (out / "recordings.json").unlink(missing_ok=True)
     model.save(out / "model.keras")
     (out / "history.json").write_text(json.dumps({"history": history, "final": final}, indent=1))
-    return export_tflite(model, out / "model.tflite")
+    tfl = export_tflite(model, out / "model.tflite")
+    split = (p.state().get("oww-features") or {}).get("split")
+    (out / "recordings.json").write_text(json.dumps({"recordings": split}))
+    return tfl
 
 
 def export_tflite(model, path: Path) -> Path:

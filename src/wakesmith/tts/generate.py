@@ -142,6 +142,23 @@ def _synthesize(
     return [audio[i, : ends[i]] for i in range(len(ids))]
 
 
+WIDE_LENGTH_SCALES = (0.75, 0.9, 1.0, 1.15, 1.3, 1.5, 1.7)
+
+
+def punctuated(texts: Sequence[str]) -> list[str]:
+    """Each text as given and read with punctuation: a full stop, a question, an exclamation and, with
+    two words or more, a comma or a pause after the first word ("hey, jarvis", "hey... jarvis")."""
+    out: list[str] = []
+    for t in texts:
+        t = t.strip()
+        first, _, rest = t.partition(" ")
+        forms = [t, f"{t}.", f"{t}?", f"{t}!"]
+        if rest:
+            forms += [f"{first}, {rest}", f"{first}... {rest}"]
+        out += [f for f in forms if f not in out]
+    return out
+
+
 @dataclass
 class VoiceSettings:
     length_scales: Sequence[float] = (0.75, 0.9, 1.0, 1.15, 1.3)

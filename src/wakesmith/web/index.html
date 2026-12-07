@@ -712,7 +712,7 @@ function drawQueue(el, J, always) {
 }
 
 // ---- wake words (dashboard) -------------------------------------------------------------------------
-const SET_NAMES = { pos: "Your recordings: the phrase", neg: "Your recordings: not the phrase", dpos: "Device clips: the phrase", dneg: "Device clips: not the phrase", rpos: "Takes recorded here: the phrase", rneg: "Recorded here: not the phrase", cv: "Common Voice speakers", other: "Other clips" };
+const SET_NAMES = { pos: "Your recordings: the phrase", neg: "Your recordings: not the phrase", dpos: "Device clips: the phrase", dneg: "Device clips: not the phrase", rpos: "Takes recorded here: the phrase", takes: "Takes recorded on a device (every call kept)", rneg: "Recorded here: not the phrase", cv: "Common Voice speakers", other: "Other clips" };
 const MODEL_NAMES = { mww: "microWakeWord", oww: "openWakeWord", "mww-cv": "microWakeWord · Common Voice speakers", "oww-cv": "openWakeWord · Common Voice speakers",
   "mww-combined": "microWakeWord · combined", "mww-combined-cv": "microWakeWord · combined · Common Voice speakers" };
 const RESULT_KINDS = ["mww", "mww-combined", "mww-cv", "mww-combined-cv", "oww", "oww-cv"];
@@ -1308,7 +1308,12 @@ async function voicesTab(p, base, steps) {
         The alignment model wakesmith uses for cutting (MMS) is CC BY-NC 4.0, like the personal data profile.</p><span class="hint" id="cvsaved"></span></section>`;
   };
   // ---- device clips: what the devices saved, labeled into the next round (rounds.py) ----
-  let dev = null, devShow = null, devFrom = "", trimEd = null, holdFrom = "", sched = null, quick = null;
+  let dev = null, devShow = null, devFrom = "", devKind = "", trimEd = null, holdFrom = "", sched = null, quick = null;
+  let spkExtra = [];  // names added in "Who's speaking" that no clip carries yet
+  // "Who's speaking": the people in the house by name (keys 1-9, in A-Z order so they don't move), plus
+  // two fixed answers. Recorded with each clip for tools that tell voices apart; training doesn't use it.
+  const SPK_FIXED = [["0", "someone else"], ["X", "can't tell"]];
+  const spkNames = () => [...new Set([...dev.clips.map(c => c.speaker), ...spkExtra].filter(s => s && !SPK_FIXED.some(([, v]) => v === s)))].sort((a, b) => a.localeCompare(b)).slice(0, 9);
   const DEVLABEL = { wake: "the phrase", not_wake: "not the phrase", skip: "leave out" };
   const KEYS = { wake: "Y", not_wake: "N", skip: "L" };
   const howTo = () => `<div class="callout info">${icon("help", 18, 2)}<div style="display:flex;flex-direction:column;gap:6px">
@@ -1329,21 +1334,33 @@ async function voicesTab(p, base, steps) {
   const devPick = () => {  // the chosen list, of the chosen device ("" every device)
     const f = ({ todo: x => !x.label, unclear: x => !x.label && x.suggestion !== "not_wake",
       wake: x => x.label === "wake", not_wake: x => x.label === "not_wake", all: () => true })[devShow];
-    return x => f(x) && (!devFrom || x.device === devFrom);
+    return x => f(x) && (!devFrom || x.device === devFrom) && (!devKind || (x.kind || "") === devKind);
   };
   const devFilter = () => {  // only when the clips come from more than one device
     const n = {}; for (const c of dev.clips) n[c.device] = (n[c.device] || 0) + 1;
     const names = Object.keys(n).sort();
     if (devFrom && !n[devFrom]) devFrom = "";
-    if (names.length < 2) return "";
-    return `<label class="row" style="gap:8px" for="devfrom"><span class="hint">Device</span><select id="devfrom">
+    const k = {}; for (const c of dev.clips) if (c.kind) k[c.kind] = (k[c.kind] || 0) + 1;
+    const kinds = Object.keys(k).sort();
+    if (devKind && !k[devKind]) devKind = "";
+    const byDev = names.length < 2 ? "" : `<label class="row" style="gap:8px" for="devfrom"><span class="hint">Device</span><select id="devfrom">
       <option value="">Every device (${dev.clips.length})</option>${names.map(d => `<option value="${esc(d)}" ${d === devFrom ? "selected" : ""}>${esc(d)} (${n[d]})</option>`).join("")}</select></label>`;
+    const byKind = kinds.length < 2 ? "" : `<label class="row" style="gap:8px" for="devkind"><span class="hint">Saved as</span><select id="devkind">
+      <option value="">Every kind (${dev.clips.length})</option>${kinds.map(d => `<option value="${esc(d)}" ${d === devKind ? "selected" : ""}>${esc(DEVKIND[d] || d)} (${k[d]})</option>`).join("")}</select></label>`;
+    return byDev + byKind;
+  };
+  const DEVKIND = { wake: "wake", nearmiss: "near miss", mistake: "mistake", noise: "noise", gated: "held back" };
+  const devDeleted = () => {  // what was deleted, with the original file, so it can be found on disk
+    const d = dev.deleted || []; if (!d.length) return "";
+    return `<details style="margin-top:12px"><summary class="hint" style="cursor:pointer;min-height:44px;display:flex;align-items:center">Deleted clips (${d.length}${d.length >= 500 ? "+" : ""})</summary>
+      <ul class="takes">${d.map(r => `<li><span class="mono hint" style="flex:1 1 260px;overflow-wrap:anywhere">${esc(r.file || r.id)}</span>
+        <span class="hint">${esc(new Date(r.deleted).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }))} · ${r.removed ? "original removed" : r.kept ? `original kept: ${esc(r.kept)}` : "original left in place"}</span></li>`).join("")}</ul></details>`;
   };
   const devRows = () => {
     const c = dev.clips, pick = devPick(), models = new Set(c.map(x => x.model || "")).size;
     const rows = c.filter(pick), shown = rows.slice(-300).reverse();
     return `${shown.map(x => `<li><button type="button" class="round" data-dplay="${esc(x.id)}" aria-label="Play ${esc(x.id)}">${icon("play", 14)}</button>
-        <span class="mono hint" style="min-width:150px">${esc(x.device)}${models > 1 && x.model ? ` · ${esc(x.model)}` : ""}<br>${esc(new Date(x.at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }))}${x.score != null ? ` · ${Number(x.score).toFixed(2)}` : ""}</span>
+        <span class="mono hint" style="min-width:150px">${esc(x.device)}${models > 1 && x.model ? ` · ${esc(x.model)}` : ""}${x.kind ? ` · ${esc(DEVKIND[x.kind] || x.kind)}` : ""}<br><span title="${esc(x.file || x.id)}" style="overflow-wrap:anywhere">${esc(x.id.split("/").pop())}</span><br>${esc(new Date(x.at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }))}${x.score != null ? ` · ${Number(x.score).toFixed(2)}` : ""}${x.speaker ? `<br>voice: ${esc(x.speaker)}` : ""}</span>
         <span style="flex:1 1 220px">${x.text == null ? `<span class="hint">not transcribed</span>` : `“${esc(x.text)}”`}${x.suggestion && !x.label ? ` <span class="tag">${x.suggestion === "unclear" ? "listen: unclear" : "sounds like " + DEVLABEL[x.suggestion]}</span>` : ""}</span>
         ${["wake", "not_wake", "skip"].map(k => `<button type="button" class="tag ${x.label === k ? "test" : ""}" data-dlabel="${k}" data-id="${esc(x.id)}" aria-pressed="${x.label === k}">${DEVLABEL[k]}</button>`).join("")}
         <button type="button" class="tag ${x.trim ? "test" : ""}" data-dtrim="${esc(x.id)}" aria-label="Trim ${esc(x.id)}" title="${x.trim ? `Trimmed to ${x.trim[0].toFixed(2)}-${x.trim[1].toFixed(2)} s` : "Trim: keep only part of the clip for training"}">${icon("scissors", 13)}${x.trim ? ` ${(x.trim[1] - x.trim[0]).toFixed(1)} s` : ""}</button>
@@ -1426,12 +1443,13 @@ async function voicesTab(p, base, steps) {
       <p class="hint" style="margin:0">${s.total} clips${s.first ? `, ${esc(new Date(s.first).toLocaleDateString())} to ${esc(new Date(s.last).toLocaleDateString())}` : ""}; ${s.transcribed} transcribed. Transcribing runs Whisper in the background. Clips where the transcript has none of the phrase's words are labeled “not the phrase” by themselves; a person listens to the rest.</p></section>
     <section class="panel" aria-labelledby="h-devl"><h2 id="h-devl" class="sr">Label the clips</h2>${howTo()}
       <div class="row" style="justify-content:space-between"><div role="tablist" class="seg" id="devseg">${seg.map(([k, l]) => `<button type="button" role="tab" aria-selected="${devShow === k}" data-dseg="${k}">${l}</button>`).join("")}</div>
-        ${devFilter()}<button type="button" class="primary" id="quickgo" ${dev.clips.filter(devPick()).length ? "" : "disabled"}>${icon("play", 14)}Quick check, one at a time</button></div>
-      ${quick ? quickPane() : `<ul class="takes" id="devlist">${devRows()}</ul>`}</section>
+        ${devFilter()}<button type="button" class="primary" id="quickgo" ${dev.clips.filter(devPick()).length ? "" : "disabled"}>${icon("play", 14)}Quick check, one at a time</button>
+        <button type="button" id="spkgo" ${dev.clips.filter(devPick()).length ? "" : "disabled"} title="Mark whose voice each clip is, one at a time (for tools that tell voices apart; training doesn't use it)">${icon("play", 14)}Mark who's speaking</button></div>
+      ${quick ? quickPane() : `<ul class="takes" id="devlist">${devRows()}</ul>${devDeleted()}`}</section>
     <section class="panel" aria-labelledby="h-devr"><h2 id="h-devr">Use them in training</h2>
-      <label class="f" for="holdfrom">Keep aside to test: clips from <span class="hint">a time (UTC); whole newest days test best, since clips of one day share voices and noise</span>
+      <label class="f" for="holdfrom">Keep aside to test: clips from <span class="hint">a time (UTC); whole newest days test best, since clips of one day share voices and noise; a clip saved within a minute of a take recorded on the device goes the way that take goes</span>
         <input type="text" id="holdfrom" class="mono" value="${esc(holdFrom)}" placeholder="2026-10-23T18:00"></label>
-      <p class="hint" style="margin:0">From then on: ${h.wake} of the phrase and ${h.not_wake} not-the-phrase clips are kept aside; ${s.labels.wake - h.wake - (s.missing_by?.wake || 0)} and ${s.labels.not_wake - h.not_wake - (s.missing_by?.not_wake || 0)} train.${s.missing ? ` ${s.missing} labeled clip${s.missing > 1 ? "s are" : " is"} missing from the folder and will be left out.` : ""}${dev.applied ? ` Last used ${esc(new Date(dev.applied.applied * 1000).toLocaleString())}.` : ""}</p>
+      <p class="hint" style="margin:0">Kept aside: ${h.wake} of the phrase and ${h.not_wake} not-the-phrase clips are kept aside; ${s.labels.wake - h.wake - (s.missing_by?.wake || 0) - (s.between?.wake || 0)} and ${s.labels.not_wake - h.not_wake - (s.missing_by?.not_wake || 0) - (s.between?.not_wake || 0)} train.${s.between ? ` ${s.between.wake + s.between.not_wake} saved between a training take and a test take are left out.` : ""}${s.missing ? ` ${s.missing} labeled clip${s.missing > 1 ? "s are" : " is"} missing from the folder and will be left out.` : ""}${dev.applied ? ` Last used ${esc(new Date(dev.applied.applied * 1000).toLocaleString())}.` : ""}</p>
       <div class="row"><button type="button" class="primary" id="devapply" ${s.labels.wake + s.labels.not_wake ? "" : "disabled"}>Use the labeled clips</button><span class="hint" id="devapplied"></span></div>
       <p class="hint" style="margin:0">Then <b>Retrain from recordings</b>. Unlabeled and "leave out" clips are never used.</p></section>`;
   };
@@ -1440,6 +1458,7 @@ async function voicesTab(p, base, steps) {
   const quickPane = () => {
     const ids = quick.ids, x = dev.clips.find(c => c.id === ids[quick.i]);
     if (!x) return `<div class="callout info">${icon("check", 18, 2)}<span>Done: ${ids.length} clip${ids.length > 1 ? "s" : ""} checked. <button type="button" id="quickend">Back to the list</button></span></div>`;
+    if (quick.mode === "speaker") return spkPane(x, ids);
     const btn = k => `<button type="button" class="${x.label === k ? "primary" : ""}" data-qlabel="${k}" aria-pressed="${x.label === k}" style="min-height:56px;flex:1 1 160px;font-size:16px"><span class="mono" style="opacity:.7">${KEYS[k]}</span> ${DEVLABEL[k][0].toUpperCase() + DEVLABEL[k].slice(1)}</button>`;
     return `<div style="display:flex;flex-direction:column;gap:14px;padding:6px 0" id="quickbox">
       <div class="row" style="justify-content:space-between"><b>Clip ${quick.i + 1} of ${ids.length}</b>
@@ -1451,13 +1470,41 @@ async function voicesTab(p, base, steps) {
         <button type="button" id="quickend" style="margin-left:auto">Stop</button></div>
       <div class="row" style="gap:10px">${btn("wake")}${btn("not_wake")}${btn("skip")}</div></div>`;
   };
-  const quickPlay = () => { const id = quick?.ids[quick.i]; if (!id) return; stopClip(); playClip($("#qplay"), `${base}/devices/audio?id=${enc(id)}`).catch(() => {}); };
+  // Who's speaking, one clip at a time: 1-9 the names, 0 someone else, X can't tell; Space, Backspace, →
+  // and Esc as in the quick check. Names are added once (box below the buttons) and then get a key.
+  const spkPane = (x, ids) => {
+    const names = spkNames(), b = (k, v) => `<button type="button" class="${x.speaker === v ? "primary" : ""}" data-qspk="${esc(v)}" aria-pressed="${x.speaker === v}" style="min-height:56px;flex:1 1 140px;font-size:16px"><span class="mono" style="opacity:.7">${k}</span> ${esc(v)}</button>`;
+    return `<div style="display:flex;flex-direction:column;gap:14px;padding:6px 0" id="quickbox">
+      <div class="row" style="justify-content:space-between"><b>Who's speaking: clip ${quick.i + 1} of ${ids.length}</b><span class="hint">played louder when quiet</span>
+        <span class="hint mono">${esc(x.device)} · ${esc(new Date(x.at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }))}${x.label ? ` · ${esc(DEVLABEL[x.label])}` : ""}</span></div>
+      <div style="font-size:18px">${x.text == null ? `<span class="hint">not transcribed</span>` : `Whisper heard: “${esc(x.text)}”`}</div>
+      <div class="row"><button type="button" id="qplay">${icon("play", 14)}Play again <span class="mono hint">Space</span></button>
+        <button type="button" id="qback" ${quick.i ? "" : "disabled"}>Back <span class="mono hint">⌫</span></button>
+        <button type="button" id="qskip">Skip for now <span class="mono hint">→</span></button>
+        ${x.speaker ? `<button type="button" data-qspk="">Clear</button>` : ""}
+        <button type="button" id="quickend" style="margin-left:auto">Stop</button></div>
+      <div class="row" style="gap:10px">${names.map((v, i) => b(String(i + 1), v)).join("")}${SPK_FIXED.map(([k, v]) => b(k, v)).join("")}</div>
+      <div class="row"><label class="f grow" for="spkadd" style="margin:0">Add a person <span class="hint">once per person; number keys follow the names in A-Z order${names.length >= 9 ? " (9 names at most)" : ""}</span>
+        <input type="text" id="spkadd" autocomplete="off" maxlength="40" placeholder="a name" ${names.length >= 9 ? "disabled" : ""}></label>
+        <button type="button" id="spkaddgo" ${names.length >= 9 ? "disabled" : ""}>Add</button></div></div>`;
+  };
+  const quickSpeaker = async v => {
+    const id = quick.ids[quick.i];
+    try { await api(base + "/devices/speakers", { method: "POST", body: { speakers: { [id]: v || null } } }); } catch (x) { err(x.message); return; }
+    const c = dev.clips.find(x => x.id === id); if (c) { if (v) c.speaker = v; else delete c.speaker; }
+    if (v) quick.i++;
+    draw(); if (v) quickPlay();
+  };
+  const quickPlay = () => { const id = quick?.ids[quick.i]; if (!id) return; stopClip(); playClip($("#qplay"), `${base}/devices/audio?id=${enc(id)}${quick.mode === "speaker" ? "&level=1" : ""}`).catch(() => {}); };
   const quickKey = e => {
     // only on the page this quick check started on: leaving it (another wake word, another page) ends it
     if (!quick || location.hash !== quick.hash) { document.removeEventListener("keydown", quickKey); quick = null; stopClip(); return; }
     if (!$("#quickbox") || e.target.closest("input, textarea, select")) return;
-    const k = { y: "wake", n: "not_wake", l: "skip" }[e.key.toLowerCase()];
-    if (k) { e.preventDefault(); quickLabel(k); }
+    const k = quick.mode === "speaker" ? null : { y: "wake", n: "not_wake", l: "skip" }[e.key.toLowerCase()];
+    const sp = quick.mode !== "speaker" ? null : /^[1-9]$/.test(e.key) ? spkNames()[+e.key - 1]
+      : SPK_FIXED.find(([key]) => key.toLowerCase() === e.key.toLowerCase())?.[1];
+    if (sp) { e.preventDefault(); quickSpeaker(sp); }
+    else if (k) { e.preventDefault(); quickLabel(k); }
     else if (e.key === " ") { e.preventDefault(); quickPlay(); }
     else if (e.key === "Backspace" && quick.i) { e.preventDefault(); quick.i--; draw(); quickPlay(); }
     else if (e.key === "ArrowRight") { e.preventDefault(); quick.i++; draw(); quickPlay(); }
@@ -1475,26 +1522,28 @@ async function voicesTab(p, base, steps) {
     const when = t => new Date(t * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
     const last = !l ? "Not synced yet." : `Last sync ${esc(when(l.at))}: ${esc(l.text)}.`;
     const daily = sc.error ? `<span class="hint">${esc(sc.error)}</span>` : !sched ? `<span class="hint">checking…</span>`
+      : sc.systemd === false ? `<span class="hint">${esc(sc.no_systemd)}</span>`
       : sc.installed ? `On, every day at ${esc(sc.at)} for every wake word with a folder set.${sc.next ? ` Next: ${esc(sc.next)}.` : ""}${sc.last_result && sc.last_result !== "success" ? ` Last run: ${esc(sc.last_result)}.` : ""}` : "Off.";
     return `<section class="panel" aria-labelledby="h-sync" id="syncbox"><h2 id="h-sync">Sync automatically</h2>
       <p style="margin:0;color:var(--soft)">Brings in this word's new clips from the folder your devices' clips arrive in and transcribes them, so you only need to listen to the unclear ones.</p>
-      <label class="f" for="syncsrc">Folder your device clips arrive in <span class="hint">read only: clips are copied, nothing there is moved or deleted</span>
+      <label class="f" for="syncsrc">Folder your device clips arrive in <span class="hint">clips are copied in: once a clip is listed here, its original isn't needed any more</span>
         <input type="text" id="syncsrc" value="${esc(y.source || "")}" placeholder="/home/you/device-clips/incoming"></label>
       <label class="f" for="syncpre">Only clips from the model named <span class="hint">the start of "model" in each clip's .json, e.g. hey_jarvis; empty: every clip</span>
         <input type="text" id="syncpre" class="mono" value="${esc(y.model_prefix || "")}" placeholder="hey_jarvis"></label>
       <label class="f" for="syncsince">Only clips from <span class="hint">optional, a time (UTC), e.g. when this model went live</span>
         <input type="text" id="syncsince" class="mono" value="${esc(y.since || "")}" placeholder="2026-10-24T18:00"></label>
       <label style="display:flex;gap:10px;align-items:center;min-height:44px;cursor:pointer"><input type="checkbox" id="syncarr" ${y.on_arrival !== false ? "checked" : ""} style="width:22px;height:22px;margin:0;accent-color:var(--orange)"><span><b>As clips arrive</b> <span class="hint">a minute after a device sends this word a clip through Device upload (while wakesmith is running)</span></span></label>
+      ${y.removable ? `<label style="display:flex;gap:10px;align-items:center;min-height:44px;cursor:pointer"><input type="checkbox" id="syncrm" ${y.remove_originals ? "checked" : ""} style="width:22px;height:22px;margin:0;accent-color:var(--orange)"><span><b>Deleting a clip removes its original too</b> <span class="hint">from the Device upload folder; kept while another wake word syncing from there hasn't brought it in</span></span></label>` : ""}
       <label class="f" for="synctakes">Takes recorded on a device <span class="hint">a whole run at a time; a held-out run counts misses honestly, since every capture with speech is kept</span>
         <select id="synctakes">${[["alternate", "Alternate runs: first for the test, next for training, …"], ["train", "Train on every run"], ["test", "Hold every run out for the test"]].map(([v, l]) => `<option value="${v}" ${(y.takes || "alternate") === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
       <div class="row"><button type="button" id="syncsave">Save</button><button type="button" id="syncnow" ${y.source ? "" : "disabled"}>Sync now</button><span class="hint" id="syncmsg"></span></div>
       <p class="hint" style="margin:0">${last}</p>
-      <div class="row"><label style="display:flex;gap:10px;align-items:center;min-height:44px;cursor:pointer"><input type="checkbox" id="syncday" ${sc.installed ? "checked" : ""} ${sched && !sc.error ? "" : "disabled"} style="width:22px;height:22px;margin:0;accent-color:var(--orange)"><b>Every day at</b></label>
+      <div class="row"><label style="display:flex;gap:10px;align-items:center;min-height:44px;cursor:pointer"><input type="checkbox" id="syncday" ${sc.installed ? "checked" : ""} ${sched && !sc.error && sc.systemd !== false ? "" : "disabled"} style="width:22px;height:22px;margin:0;accent-color:var(--orange)"><b>Every day at</b></label>
         <input type="text" id="syncat" class="mono" value="${esc(sc.at || "03:30")}" style="width:90px" aria-label="time of day, 24 hour"><span class="hint">${daily}</span></div></section>`;
   };
   const syncWire = () => {
     const msg = t => { const m = $("#syncmsg"); if (m) m.textContent = t; };
-    $("#syncsave").onclick = async () => { err(); try { dev.sync = await api(base + "/devices/sync", { method: "PUT", body: { source: $("#syncsrc").value, model_prefix: $("#syncpre").value, since: $("#syncsince").value, on_arrival: $("#syncarr").checked, takes: $("#synctakes").value } }); draw(); msg("saved"); } catch (e) { err(e.message); } };
+    $("#syncsave").onclick = async () => { err(); try { dev.sync = await api(base + "/devices/sync", { method: "PUT", body: { source: $("#syncsrc").value, model_prefix: $("#syncpre").value, since: $("#syncsince").value, on_arrival: $("#syncarr").checked, takes: $("#synctakes").value, ...($("#syncrm") ? { remove_originals: $("#syncrm").checked } : {}) } }); draw(); msg("saved"); } catch (e) { err(e.message); } };
     $("#syncnow").onclick = async () => { err(); try { await api(base + "/devices/sync", { method: "POST" }); msg("syncing in the background: Training shows the log; come back in a few minutes"); } catch (e) { err(e.message); } };
     const setDaily = async () => { err(); try { sched = await api("/api/clips-schedule", { method: "PUT", body: { on: $("#syncday").checked, at: $("#syncat").value.trim() } }); draw(); } catch (e) { err(e.message); $("#syncday").checked = !!sched?.installed; } };
     $("#syncday").onchange = setDaily;
@@ -1508,18 +1557,32 @@ async function voicesTab(p, base, steps) {
     if ($("#devaccept")) $("#devaccept").onclick = async () => { err(); try { const r = await api(base + "/devices/accept", { method: "POST" }); msg(`${r.changed} labeled`); await loadDev(); } catch (e) { err(e.message); } };
     $("#devseg").onclick = e => { const b = e.target.closest("[data-dseg]"); if (b) { if (quick) quickStop(); devShow = b.dataset.dseg; draw(); } };
     if ($("#devfrom")) $("#devfrom").onchange = () => { if (quick) quickStop(); devFrom = $("#devfrom").value; draw(); };
-    $("#quickgo").onclick = () => { quick = { ids: dev.clips.filter(devPick()).reverse().map(x => x.id), i: 0, hash: location.hash };
+    if ($("#devkind")) $("#devkind").onchange = () => { if (quick) quickStop(); devKind = $("#devkind").value; draw(); };
+    const quickStart = (ids, mode) => { quick = { ids, i: 0, hash: location.hash, mode };
       window.addEventListener("hashchange", () => { document.removeEventListener("keydown", quickKey); stopClip(); quick = null; }, { once: true });
       document.removeEventListener("keydown", quickKey); document.addEventListener("keydown", quickKey); draw(); quickPlay(); };
+    $("#quickgo").onclick = () => quickStart(dev.clips.filter(devPick()).reverse().map(x => x.id), "label");
+    // with a suggested list (devices/speaker_order.txt, e.g. from a tool that tells voices apart): just
+    // its clips not marked yet, in its order, whichever tab is open: a few dozen, not every clip.
+    // Without one (or once it's done): the shown clips with no voice yet, newest first
+    $("#spkgo").onclick = () => { const byId = new Map(dev.clips.map(x => [x.id, x]));
+      const listed = (dev.speaker_order || []).filter(id => byId.has(id) && !byId.get(id).speaker);
+      if (listed.length) { quickStart(listed, "speaker"); return; }
+      const rows = dev.clips.filter(devPick()), todo = rows.filter(x => !x.speaker);
+      quickStart((todo.length ? todo : rows).reverse().map(x => x.id), "speaker"); };
     if (quick) {
       $("#quickend").onclick = quickStop;
       if ($("#qplay")) { $("#qplay").onclick = quickPlay; $("#qback").onclick = () => { quick.i--; draw(); quickPlay(); };
         $("#qskip").onclick = () => { quick.i++; draw(); quickPlay(); };
-        $("#quickbox").onclick = e => { const b = e.target.closest("[data-qlabel]"); if (b) quickLabel(b.dataset.qlabel); }; }
+        $("#quickbox").onclick = e => { const b = e.target.closest("[data-qlabel]"); if (b) quickLabel(b.dataset.qlabel);
+          const s = e.target.closest("[data-qspk]"); if (s) quickSpeaker(s.dataset.qspk); };
+        if ($("#spkaddgo")) { const add = () => { const v = $("#spkadd").value.split(/\s+/).filter(Boolean).join(" ").slice(0, 40);
+            if (v && !spkNames().includes(v) && !SPK_FIXED.some(([, f]) => f === v)) spkExtra.push(v); draw(); };  // focus leaves the box, so the number keys work again
+          $("#spkaddgo").onclick = add; $("#spkadd").onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); add(); } }; } }
     }
     $("#holdfrom").onchange = async () => { holdFrom = $("#holdfrom").value.trim(); await loadDev(); };
     $("#devapply").onclick = async () => { err(); try { const r = await api(base + "/devices/apply", { method: "POST", body: { holdout_from: $("#holdfrom").value.trim() } });
-      $("#devapplied").textContent = Object.entries(r).map(([k, v]) => `${k === "pos" ? "phrase" : "not the phrase"}: ${v.train} train, ${v.heldout} test${v.missing ? `, ${v.missing} missing (left out)` : ""}`).join("; ") || "nothing labeled"; } catch (e) { err(e.message); } };
+      $("#devapplied").textContent = Object.entries(r).map(([k, v]) => `${k === "pos" ? "phrase" : "not the phrase"}: ${v.train} train, ${v.heldout} test${v.missing ? `, ${v.missing} missing (left out)` : ""}${v.between_takes ? `, ${v.between_takes} between a training take and a test take (left out)` : ""}`).join("; ") || "nothing labeled"; } catch (e) { err(e.message); } };
     trimWire();
     if ($("#devlist")) $("#devlist").onclick = async e => {
       const pl = e.target.closest("[data-dplay]"), lb = e.target.closest("[data-dlabel]");
@@ -1527,7 +1590,8 @@ async function voicesTab(p, base, steps) {
       if (tr) { trimOpen(tr.dataset.dtrim); return; }
       if (del) {  // two presses: the first asks, the second deletes (no dialog)
         if (!del.dataset.armed) { del.dataset.armed = "1"; del.textContent = "Delete?"; del.classList.add("danger"); setTimeout(() => { if (del.isConnected) { delete del.dataset.armed; del.innerHTML = icon("trash", 13); del.classList.remove("danger"); } }, 4000); return; }
-        try { await api(base + "/devices/delete", { method: "POST", body: { ids: [del.dataset.ddel] } }); await loadDev(); } catch (x) { err(x.message); }
+        try { const r = await api(base + "/devices/delete", { method: "POST", body: { ids: [del.dataset.ddel] } }); await loadDev();
+          if (r.removed) msg("deleted, and its original removed"); else if (r.kept) msg("deleted; its original was kept (see Deleted clips)"); } catch (x) { err(x.message); }
         return;
       }
       if (pl) playClip(pl, `${base}/devices/audio?id=${enc(pl.dataset.dplay)}`).catch(x => err(x.message));
@@ -2630,9 +2694,9 @@ function viewHelp() {
       ${qa("Test recordings", "Real recordings listed in HELDOUT.txt and never trained on. They are the honest test: a model always looks good on what it learned from.")}
       ${qa("False trigger", "The model fires on something that is not the phrase: TV, talk, a sound-alike. Counted on your not-the-phrase clips.")}
       ${qa("Sound-alikes", "Words and phrases close to yours (\"commuter\" for \"computer\"). Synthetic voices say them so the model learns to ignore them.")}
-      ${qa("Front end", "How a device turns audio into the features a model sees. ESPHome uses the TFLite Micro front end; some custom devices use another. The export is tagged with the one it was trained on.")}
+      ${qa("Front end", "How a device turns audio into the features a model sees. ESPHome uses the TFLite Micro front end; some custom devices use another. The export is tagged with the one its candidate was picked and its cutoff tuned on.")}
       ${qa("microWakeWord and openWakeWord", "The two model types. microWakeWord runs on small ESP32 boards (ESPHome); openWakeWord runs in Home Assistant's Wyoming add-on and on bigger devices.")}
-      ${qa("Candidates", "A Standard run trains microWakeWord several times with different seeds and keeps the one with the fewest false triggers on half of your test recordings, among those that catch at least 70% as many takes as the best one (a seed that barely fires has few false triggers but is no use). The results come from the other half, which played no part in choosing. Results lists all three and says why one was kept.")}
+      ${qa("Candidates", "A Standard run trains microWakeWord several times with different seeds and keeps the one that catches the most of half of your test recordings at a matched number of false triggers (each at its own cutoff, for a few false-trigger budgets: at one fixed cutoff the seed that scores lowest overall always has the fewest false triggers). The results come from the other half, which played no part in choosing. Results lists all three and says why one was kept.")}
       ${qa("Combined model", "One microWakeWord file that averages the candidates' scores. Seeds make different mistakes, so the average can fire less on noise without missing calls, but not every round gains: compare it with the kept candidate before choosing it. It is about three times the size and needs three times the tensor arena; it runs anywhere a single model does. Turn it on under Advanced or on the Training page, or press Combine the candidates on Results; choose it under Export. A new run keeps the previous round's candidates: Combine previous on Results averages those instead.")}
       ${qa("Do I have to open each wake word to record?", "No. Record a room makes one recording for all of them: put the phone next to the device, press Start and follow the script (room sound, three claps, then each wake word from each spot). wakesmith cuts it into takes, you check the guesses, and Send puts each take in its own wake word, with room sound and other talk as not-the-phrase clips for all of them. The claps become this house's room echoes for training.")}
       ${qa("Versions (v1, v2, …)", "Each wake word can have several versions: every round of training you try is one, numbered in the order you made them, with a short note on what it tried. The wake words page shows one row per word; the arrow folds out its versions. The version marked Live is the one on your devices. Rename the word or edit a version's note from the ⋯ menu.")}

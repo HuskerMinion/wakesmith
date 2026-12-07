@@ -58,6 +58,10 @@ from ..real import KIND, VERDICTS, RealData
 HERE = Path(__file__).resolve().parent
 COMBINED_KINDS = ("mww-combined", "mww-combined-cv")  # results of the combined model (ensemble.py)
 TAKE_MAX_BYTES = 2_000_000  # 30 s of 16 kHz 16-bit mono is under 1 MB; room for WAV headers
+UPLOADS_AT_ONCE = 4  # device uploads read and stored at once (each body up to 24 MB in memory)
+UPLOAD_WAIT_S = 30  # an upload waiting longer for a free slot gets 503 (the device sends it again)
+UPLOAD_READ_S = 60  # an upload whose body stalls this long gets 408 and frees its slot
+UPLOAD_TOTAL_S = 300  # and one not in after this long (24 MB needs under 1 Mbit/s for that)
 STATIC = {
     "wakesmith-w.png": "image/png",
     "favicon.png": "image/png",
@@ -1066,12 +1070,16 @@ def create_app(token: str | None = None, listen: dict | None = None) -> FastAPI:
             "clips": rounds.load(p),
             "applied": json.loads(meta.read_text()) if meta.exists() else None,
             "sync": _sync_info(p),
+            "deleted": rounds.deleted_log(p)[:500],
+            "speaker_order": rounds.speaker_order(p),
         }
 
     def _sync_info(p: projects.Project) -> dict:
         last = clipsync.last_result(p)
         return {
             **vars(p.devices),
+            # deleting may remove originals only from the Device upload folder (wakesmith wrote them)
+            "removable": rounds.removable_folder(p) is not None,
             "last": {**last, "text": clipsync.describe(last)} if last else None,
         }
 
@@ -1086,6 +1094,7 @@ def create_app(token: str | None = None, listen: dict | None = None) -> FastAPI:
         p.devices.model_prefix = str(body.get("model_prefix", p.devices.model_prefix)).strip()
         p.devices.since = str(body.get("since", p.devices.since)).strip()
         p.devices.on_arrival = bool(body.get("on_arrival", p.devices.on_arrival))
+        p.devices.remove_originals = bool(body.get("remove_originals", p.devices.remove_originals))
         tk = str(body.get("takes", p.devices.takes))
         if tk not in takes.MODES:
             raise HTTPException(400, f"takes: one of {', '.join(takes.MODES)}")
@@ -1106,16 +1115,29 @@ def create_app(token: str | None = None, listen: dict | None = None) -> FastAPI:
 
     @app.get("/api/clips-schedule")
     async def clips_schedule():
-        return await asyncio.to_thread(clipsync.status)
+        return await asyncio.to_thread(_schedule_status)
+
+    def _schedule_status() -> dict:
+        """clipsync.status, and whether a daily timer can be set up here at all (systemd)."""
+        if not jobs.systemd_user_manager():
+            s = {"installed": False, "enabled": False, "at": "", "next": "", "log": []}
+            return {**s, "systemd": False, "no_systemd": jobs.NO_SYSTEMD}
+        return {**clipsync.status(), "systemd": True}
 
     @app.put("/api/clips-schedule")
     async def clips_schedule_set(request: Request):
         """The daily sync of every wake word with a source folder: {on, at: "HH:MM"}."""
         body = await request.json()
+        if not await asyncio.to_thread(jobs.systemd_user_manager):
+            if body.get("on"):
+                raise HTTPException(400, jobs.NO_SYSTEMD)
+            return await asyncio.to_thread(_schedule_status)  # nothing to turn off
         try:
             if body.get("on"):
-                return await asyncio.to_thread(clipsync.install, str(body.get("at") or "03:30"))
-            return await asyncio.to_thread(clipsync.remove)
+                await asyncio.to_thread(clipsync.install, str(body.get("at") or "03:30"))
+            else:
+                await asyncio.to_thread(clipsync.remove)
+            return await asyncio.to_thread(_schedule_status)
         except ValueError as e:
             raise HTTPException(400, str(e)) from None
         except (RuntimeError, OSError) as e:
@@ -1140,33 +1162,59 @@ def create_app(token: str | None = None, listen: dict | None = None) -> FastAPI:
             return refused
         return {"ok": True, "wakesmith": __version__}
 
+    upload_slots = asyncio.Semaphore(UPLOADS_AT_ONCE)
+
     @app.post("/api/clips/")
     @app.post("/api/clips")
     async def clips_upload(request: Request):
         if (refused := _device_auth(request)) is not None:
             return refused
         too_large = (
-            f"too large: the audio may be {inbox.AUDIO_MAX_BYTES} bytes, "
-            f"the whole request {inbox.BODY_MAX_BYTES}"
+            f"too large: the audio may be {inbox.AUDIO_MAX_BYTES} bytes "
+            f"({inbox.AMBIENT_MAX_BYTES} for {inbox.AMBIENT}), the whole request {inbox.BODY_MAX_BYTES}"
         )
         try:
             if int(request.headers.get("content-length") or 0) > inbox.BODY_MAX_BYTES:
                 return _device_error(413, too_large)
         except ValueError:
             return _device_error(400, "bad Content-Length")
-        body = bytearray()
-        async for chunk in request.stream():  # counted as it arrives
-            body += chunk
-            if len(body) > inbox.BODY_MAX_BYTES:
-                return _device_error(413, too_large)
         try:
-            parts = await asyncio.to_thread(  # off the event loop: up to 2 MB to split
-                inbox.parse_multipart, request.headers.get("content-type", ""), bytes(body)
-            )
-            missing = [k for k in ("audio", "meta") if k not in parts]
-            if missing:
-                raise inbox.BadUpload(f"missing part: {', '.join(missing)}")
-            stored = await asyncio.to_thread(inbox.store, parts["audio"], parts["meta"])
+            # a few at a time: each body (up to 24 MB, the size known only once the meta is read) is
+            # held in memory until it's checked and stored
+            try:  # a stalled upload mustn't hold the rest off for long: busy, try again
+                await asyncio.wait_for(upload_slots.acquire(), UPLOAD_WAIT_S)
+            except asyncio.TimeoutError:  # Python 3.10: wait_for raises this one, not TimeoutError
+                return _device_error(503, "busy with other uploads: try again shortly")
+            try:
+                body = bytearray()
+                chunks = request.stream().__aiter__()
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + UPLOAD_TOTAL_S
+                while (
+                    True
+                ):  # counted as it arrives; a stalled or trickling sender gives its slot back
+                    left = deadline - loop.time()
+                    try:
+                        if left <= 0:
+                            raise asyncio.TimeoutError
+                        chunk = await asyncio.wait_for(chunks.__anext__(), min(UPLOAD_READ_S, left))
+                    except StopAsyncIteration:
+                        break
+                    except asyncio.TimeoutError:  # Python 3.10: not TimeoutError
+                        return _device_error(408, "the upload stalled: send it again")
+                    body += chunk
+                    if len(body) > inbox.BODY_MAX_BYTES:
+                        return _device_error(413, too_large)
+                parts = await asyncio.to_thread(  # off the event loop: up to 24 MB to split
+                    inbox.parse_multipart, request.headers.get("content-type", ""), bytes(body)
+                )
+                del body
+                missing = [k for k in ("audio", "meta") if k not in parts]
+                if missing:
+                    raise inbox.BadUpload(f"missing part: {', '.join(missing)}")
+                stored = await asyncio.to_thread(inbox.store, parts["audio"], parts["meta"])
+            finally:
+                upload_slots.release()
         except inbox.TooLarge as e:
             return _device_error(413, str(e))
         except inbox.BadUpload as e:
@@ -1174,7 +1222,8 @@ def create_app(token: str | None = None, listen: dict | None = None) -> FastAPI:
         except (OSError, ValueError) as e:  # disk full, a folder that can't be made
             why = getattr(e, "strerror", None) or type(e).__name__
             return _device_error(500, f"could not store the clip: {why}")
-        if not stored.get("duplicate"):  # the words that take it sync a minute after the burst ends
+        ambient = stored["stored"].split("/")[1:2] == [inbox.AMBIENT]
+        if not stored.get("duplicate") and not ambient:  # its words sync a minute after the burst
             try:
                 model = takes.word(json.loads(parts["meta"]))
                 await asyncio.to_thread(arrivals.note, inbox.folder() / stored["stored"], model)
@@ -1249,6 +1298,18 @@ def create_app(token: str | None = None, listen: dict | None = None) -> FastAPI:
         except ValueError as e:
             raise HTTPException(400, str(e)) from None
 
+    @app.post("/api/projects/{name}/devices/speakers")
+    async def devices_speakers(name: str, request: Request):
+        """Who is speaking in clips, by id ({"speakers": {id: name or null}}): recorded only."""
+        body = await _json_object(request)
+        speakers = body.get("speakers", {})
+        if not isinstance(speakers, dict):
+            raise HTTPException(400, "speakers: an object of clip id to a name")
+        try:
+            return {"changed": await asyncio.to_thread(rounds.set_speakers, proj(name), speakers)}
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+
     async def _json_object(request: Request) -> dict:
         try:
             body = await request.json()
@@ -1260,7 +1321,8 @@ def create_app(token: str | None = None, listen: dict | None = None) -> FastAPI:
 
     @app.post("/api/projects/{name}/devices/delete")
     async def devices_delete(name: str, request: Request):
-        """Delete device clips by id: gone here and never imported again (rounds.delete)."""
+        """Delete device clips by id: gone here and never imported again; the originals too when the
+        word's remove_originals is on (rounds.delete_clips)."""
         p, body = proj(name), await _json_object(request)
         ids = body.get("ids")
         if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
@@ -1269,7 +1331,7 @@ def create_app(token: str | None = None, listen: dict | None = None) -> FastAPI:
             raise HTTPException(409, "a job of this wake word is running; delete after it ends")
         try:
             with clipsync._locked(p):  # a sync rewrites the index: never under it
-                return {"deleted": await asyncio.to_thread(rounds.delete, p, ids)}
+                return await asyncio.to_thread(rounds.delete_clips, p, ids)
         except clipsync.Busy:
             raise HTTPException(
                 409, "a sync of this wake word is running; try again in a minute"
@@ -1313,17 +1375,50 @@ def create_app(token: str | None = None, listen: dict | None = None) -> FastAPI:
         frm = str(body.get("holdout_from", "")).strip()
         if not frm:
             raise HTTPException(400, "choose where the held-out days start")
-        return await asyncio.to_thread(rounds.apply, proj(name), frm)
+        p = proj(name)
+
+        def use() -> dict:
+            # the clip index first (a command-line sync may hold it a while: nothing else waits),
+            # the jobs lock only for the check. A job started after it reads devices/ in its real
+            # stage, under this same index lock, so only once the clips are written.
+            with rounds.index_lock(p):
+                with jobs._locked():
+                    running = jobs.busy(p)
+                if running:  # training reads devices/pos and neg: never replaced under it
+                    raise HTTPException(
+                        409, "a job of this wake word is running; use the clips after it ends"
+                    )
+                return rounds.apply(p, frm)
+
+        return await asyncio.to_thread(use)
 
     @app.get("/api/projects/{name}/devices/audio")
-    def devices_audio(name: str, id: str):
+    def devices_audio(name: str, id: str, level: bool = False):
+        """The clip as saved; level=1 brings a quiet one up to be heard (peak to -3 dBFS, at most +30 dB)
+        for listening only: the file itself is never changed."""
         try:
             f = rounds.file(proj(name), id)
         except ValueError:
             raise HTTPException(404, "no such clip") from None
         if not f.is_file():
             raise HTTPException(404, "no such clip")
-        return FileResponse(f, media_type="audio/wav")
+        if not level:
+            return FileResponse(f, media_type="audio/wav")
+        import io
+
+        import numpy as np
+        import soundfile as sf
+
+        try:
+            a, sr = sf.read(str(f), dtype="float32", always_2d=True)
+        except RuntimeError:  # soundfile.LibsndfileError, a damaged or non-audio file
+            raise HTTPException(404, "not a readable clip") from None
+        peak = float(np.abs(a).max()) if a.size else 0.0
+        if peak > 0:
+            a = a * min(10 ** (-3 / 20) / peak, 10 ** (30 / 20))
+        buf = io.BytesIO()
+        sf.write(buf, a, sr, format="WAV", subtype="PCM_16")
+        return Response(buf.getvalue(), media_type="audio/wav")
 
     # -- jobs --------------------------------------------------------------------------------
     @app.post("/api/projects/{name}/train")

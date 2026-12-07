@@ -47,7 +47,7 @@ from pathlib import Path
 
 from . import assistant, jobs, models, mww
 from . import project as projects
-from .candidates import KEEP_CANDIDATE
+from .candidates import KEEP_CANDIDATE, KEEP_RECORD
 from .pipeline import STAGES, enabled
 from .project import Project
 from .real import RealData
@@ -275,7 +275,7 @@ def plan(p: Project, clips: bool = False, found: dict[str, list[str]] | None = N
                     add(str(d.relative_to(p.dir)), "half-trained candidate of a stopped run")
                 continue
             for x in sorted(d.iterdir()):
-                if x.name not in KEEP_CANDIDATE:
+                if x.name not in KEEP_CANDIDATE and x.name != KEEP_RECORD:
                     add(str(x.relative_to(p.dir)), "candidate's training logs and checkpoints")
     prev = p.path("mww", "candidates.previous")
     if _safe(p, "mww/candidates.previous") and prev.is_dir():
@@ -283,7 +283,7 @@ def plan(p: Project, clips: bool = False, found: dict[str, list[str]] | None = N
             if not d.is_dir() or d.is_symlink():
                 continue
             for x in sorted(d.iterdir()):
-                if x.name not in KEEP_CANDIDATE:
+                if x.name not in KEEP_CANDIDATE and x.name != KEEP_RECORD:
                     add(str(x.relative_to(p.dir)), "previous round's training logs and checkpoints")
     if p.path("mww", "trained.previous").exists() and not mww.model_path(p).exists():
         # a stopped run moved the model aside and none came back: it's the model, not a spare

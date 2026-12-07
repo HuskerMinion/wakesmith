@@ -207,6 +207,51 @@ def fire_delays(
     return out
 
 
+def built_from_other(entry: dict, st: dict, now: str | None) -> bool:
+    """Whether a features or train stage entry was built from other recordings than real/ holds now.
+    One without a record (built by an older wakesmith) counts as other once the recordings have been
+    prepared by this one (the real stage's record has "devices"); before that, as unknown."""
+    if now is None:
+        return False
+    if entry.get("split") is not None:  # done, or stopped/failed with the earlier one left in place
+        return entry["split"] != now
+    if entry.get("status") != "done":  # never built (or nothing recorded of what is left): no model
+        return False
+    return "devices" in (st.get("real") or {})
+
+
+def model_recordings(p: Project, kind: str) -> tuple[bool, str | None]:
+    """(the project's model of `kind` is there, the recordings fingerprint kept with it or None). The
+    record lives in the model's own folder, so a stopped run never pairs a model with another's."""
+    f = (
+        p.path("mww", "trained", "recipe.json")
+        if kind == "mww"
+        else p.path("oww", "model", "recordings.json")
+    )
+    there = (
+        mww.model_path(p) if kind == "mww" else p.path("oww", "model", "model.tflite")
+    ).exists()
+    try:
+        rec = json.loads(f.read_text()).get("recordings")
+    except (OSError, ValueError, AttributeError):
+        rec = None
+    return there, rec if isinstance(rec, str) else None
+
+
+def model_from_other(p: Project, kind: str, now: str | None = None) -> bool:
+    """Whether the project's model of `kind` learned beside other recordings than real/ holds now: by
+    its record, or, with none, once this wakesmith prepared the recordings (built_from_other)."""
+    from .real import held_fingerprint
+
+    there, rec = model_recordings(p, kind)
+    if not there:
+        return False
+    now = held_fingerprint(p) if now is None else now
+    return built_from_other(
+        {"status": "done", "split": rec} if rec else {"status": "done"}, p.state(), now
+    )
+
+
 def score(
     p: Project,
     kind: str,
@@ -221,6 +266,14 @@ def score(
     speakers), saved as results/<kind>-<tag>.json. report_half: when the project's kept model was
     picked on half of the held-out recordings (pick_split), the result is that model on the other half,
     with the whole set under "full". out: save there instead (a model file that isn't the project's)."""
+    if model is None:  # the project's model: never scored on recordings it may have learned from
+        from .real import held_fingerprint
+
+        if model_from_other(p, kind, held_fingerprint(p)):
+            raise ValueError(
+                f"the {kind} model was trained beside other recordings than the test holds now: "
+                f"train again (from {kind}-features)"
+            )
     project_frontend = p.microwakeword.frontend
     frontend = (frontend or project_frontend) if kind == "mww" else None
     if kind == "mww":
@@ -231,10 +284,14 @@ def score(
         pos = {f.name: peak(f) for f in sorted(positives.glob("*.wav"))}
     elif frontend == "zserge":
         real = RealData(p)
+        # the originals, untrimmed (as a device hears them), of the clips prepared as the test set:
+        # one held out since (HELDOUT.txt changed, not prepared again) may have been trained on
+        prepared = {f.name for f in p.path("real", "test").glob("*.wav")}
         pos = {
             flat_name(s, f): peak(real.file(s, f))
             for s in real.of_kind("wake")
             for f in real.heldout(s)
+            if flat_name(s, f) in prepared
         }
     else:
         pos = {f.name: peak(f) for f in sorted(p.path("real", "test").glob("*.wav"))}
@@ -288,7 +345,22 @@ def score_combined(p: Project, log: Callable[[str], None] = print) -> dict:
     from . import ensemble
 
     files = {k: p.path("results", f"{k}.json") for k in ("mww-combined", "mww-combined-cv")}
+    from .real import held_fingerprint
+
     model = ensemble.model_path(p)
+    info, now = ensemble.info(p) or {}, held_fingerprint(p)
+    # its candidates learned from other recordings (or from unknown ones, built before the record,
+    # once this wakesmith prepared the recordings): not scored
+    rec = (
+        {"status": "done", "split": info.get("recordings")}
+        if info.get("recordings")
+        else {"status": "done"}
+    )
+    if model.exists() and built_from_other(rec, p.state(), now):  # no readable record: unknown
+        log(
+            "combined model not scored: built from candidates trained on other recordings; combine again"
+        )
+        model = model.with_name("none")
     if not (p.microwakeword.enabled and model.exists()):
         for f in files.values():
             f.unlink(missing_ok=True)
@@ -316,11 +388,17 @@ def set_id(src: str, f: str) -> str:
 
 def _held_sets(p: Project) -> dict[str, str]:
     """Prepared held-out clip name -> its test set, from the real recordings as they are now."""
+    from . import takes  # takes imports real, which evaluate shares: late, to keep imports simple
+
     real = RealData(p)
     try:
-        return {flat_name(s, f): set_id(s, f) for s in real.sources for f in real.heldout(s)}
+        out = {flat_name(s, f): set_id(s, f) for s in real.sources for f in real.heldout(s)}
     except (OSError, ValueError):  # folders moved since preparing: fall back to the clip names
         return {}
+    for n in takes.heldout_names(p):  # a device take run: every call kept, so misses count
+        if n in out:
+            out[n] = "takes"
+    return out
 
 
 def set_name(clip: str) -> str:

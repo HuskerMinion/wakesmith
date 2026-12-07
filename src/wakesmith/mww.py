@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -111,7 +112,13 @@ def feature_jobs(p: Project) -> list[tuple[str, str, list[str], int, int]]:
 
 
 _AUG = None
+_AUG_CLEAR = None  # the "clear" augmentation, when a project asks for it for some clips
+_CLEAR: frozenset[str] = frozenset()  # which: "synthetic" and/or "real" positives
 _LIMITS = None
+POSITIVE_AUGMENTATIONS = ("standard", "clear")
+_SYNTH = re.compile(
+    r"clip_\d{6}\.wav"
+)  # a generated clip (_originals); real ones are named otherwise
 
 
 def impulse_paths(p: Project, rir_dir: str) -> list[str]:
@@ -134,9 +141,13 @@ def impulse_paths(p: Project, rir_dir: str) -> list[str]:
 
 
 def _init_worker(
-    background: list[str], rir_paths: list[str], trailing: tuple[float, float]
+    background: list[str],
+    rir_paths: list[str],
+    trailing: tuple[float, float],
+    positive: str = "standard",
+    real: str = "standard",
 ) -> None:
-    global _AUG, _LIMITS
+    global _AUG, _AUG_CLEAR, _CLEAR, _LIMITS
     import warnings
 
     warnings.filterwarnings("ignore")
@@ -151,15 +162,48 @@ def _init_worker(
     random.seed(seed)
     np.random.seed(seed)
     _AUG = Augmentation(**augmentation_settings(background, rir_paths, trailing))
+    _CLEAR = frozenset(k for k, v in (("synthetic", positive), ("real", real)) if v == "clear")
+    _AUG_CLEAR = (
+        Augmentation(**augmentation_settings(background, rir_paths, trailing, "clear"))
+        if _CLEAR
+        else None
+    )
 
 
 def augmentation_settings(
-    background: list[str], rir_paths: list[str], trailing: tuple[float, float]
+    background: list[str],
+    rir_paths: list[str],
+    trailing: tuple[float, float],
+    kind: str = "standard",
 ) -> dict:
     """microWakeWord Augmentation's arguments: its basic_training_notebook's settings with Wake Word
     Studio's changes, which held up best on real calls: a little more EQ, pitch and color noise, a
     gain sweep inside some clips (GainTransition), background up to 15 dB under the clip (10 before),
-    and the quiet after the phrase from the project (microwakeword.min/max_trailing_s)."""
+    and the quiet after the phrase from the project (microwakeword.min/max_trailing_s). kind "clear"
+    (synthetic positives, microwakeword.positive_augmentation): background 5-10 dB under the phrase,
+    room echo on 70% of clips, less EQ, distortion and color noise, no gain sweep."""
+    if kind == "clear":
+        return {
+            "augmentation_duration_s": 3.2,
+            "augmentation_probabilities": {
+                "SevenBandParametricEQ": 0.1,
+                "TanhDistortion": 0.05,
+                "PitchShift": 0.15,
+                "BandStopFilter": 0.1,
+                "AddColorNoise": 0.1,
+                "AddBackgroundNoise": 0.7,
+                "Gain": 0.8,
+                "RIR": 0.7,
+            },
+            "impulse_paths": list(rir_paths),
+            "background_paths": list(background),
+            "background_min_snr_db": 5,
+            "background_max_snr_db": 10,
+            "min_jitter_s": trailing[0],
+            "max_jitter_s": trailing[1],
+        }
+    if kind != "standard":
+        raise ValueError(f"augmentation {kind!r} (want one of {', '.join(POSITIVE_AUGMENTATIONS)})")
     return {
         "augmentation_duration_s": 3.2,
         "augmentation_probabilities": {
@@ -190,6 +234,24 @@ def trim_silence(a: np.ndarray) -> np.ndarray:
 
     t = remove_silence_webrtc(a)
     return t if len(t) - min(2000, len(a)) >= 3200 else a
+
+
+def trim_ends(a: np.ndarray, frame: int = 480) -> np.ndarray:
+    """A synthetic clip from its first to its last voiced 30 ms frame (WebRTC voice detection, as
+    trim_silence): the quiet before and after goes, pauses inside the phrase stay (samples.variety:
+    wide puts some there on purpose). Unchanged when under 0.2 s of voice is found."""
+    import webrtcvad
+
+    vad = webrtcvad.Vad(0)
+    pcm = np.clip(np.round(a * 32767), -32768, 32767).astype(np.int16)
+    voiced = [
+        i
+        for i in range(0, len(pcm) - frame + 1, frame)
+        if vad.is_speech(pcm[i : i + frame].tobytes(), 16000)
+    ]
+    if len(voiced) * frame < 3200:
+        return a
+    return a[voiced[0] : voiced[-1] + frame]
 
 
 PARTIAL_KEEP = (0.25, 0.6)  # share of the speech a cut-off clip keeps
@@ -227,6 +289,11 @@ def end_at_pause(a: np.ndarray, rng: np.random.Generator | None = None) -> np.nd
 
 def _shard(args) -> int:
     _set, _split, files, repeat, slide, out, trim = args  # trim: the real clips, quiet cut out
+    # "clear" positives: their own augmentation, every synthetic positive's quiet before and after cut
+    # first (real ones are trimmed as set by real.trim_silence)
+    clear = (
+        _CLEAR if _AUG_CLEAR is not None and _set in ("positive", "real_positive") else frozenset()
+    )
     from microwakeword.audio.audio_utils import generate_features_for_clip
     from mmap_ninja.ragged import RaggedMmap
 
@@ -246,7 +313,11 @@ def _shard(args) -> int:
                     a = end_at_pause(a)
                 if _split == "training" and f in trim:
                     a = trim_silence(a)
-                spec = generate_features_for_clip(_AUG.augment_clip(a), 10)
+                generated = _set == "positive" and _SYNTH.fullmatch(os.path.basename(f)) is not None
+                if generated and "synthetic" in clear:
+                    a = trim_ends(a)  # not trim_silence: the pauses inside a phrase stay
+                aug = _AUG_CLEAR if ("synthetic" if generated else "real") in clear else _AUG
+                spec = generate_features_for_clip(aug.augment_clip(a), 10)
                 spec = np.round(spec / _FEATURE_SCALE).astype(np.uint16)
                 if slide == 1:
                     yield spec
@@ -279,6 +350,17 @@ def build_features(p: Project, workers: int, log=print) -> None:
     rirs = impulse_paths(p, str(assets.fetch(assets.ASSETS["mit-rirs"])))
     if len(rirs) > 1:
         log(f"mww features: room echoes from the MIT set and {len(set(rirs[1:]))} house claps")
+    positive = p.microwakeword.positive_augmentation
+    if positive not in POSITIVE_AUGMENTATIONS:
+        raise ValueError(
+            f"microwakeword.positive_augmentation: {positive!r} "
+            f"(want one of {', '.join(POSITIVE_AUGMENTATIONS)})"
+        )
+    real_aug = p.real.augmentation
+    if real_aug not in POSITIVE_AUGMENTATIONS:
+        raise ValueError(
+            f"real.augmentation: {real_aug!r} (want one of {', '.join(POSITIVE_AUGMENTATIONS)})"
+        )
     jobs = feature_jobs(p)
     trim: frozenset[str] = frozenset()
     if p.real.trim_silence:  # every real clip, also real positives mixed into the synthetic set
@@ -289,7 +371,13 @@ def build_features(p: Project, workers: int, log=print) -> None:
     out_root.mkdir(parents=True, exist_ok=True)
     # kept next to the features (archiving a project removes the features) and in them (a project
     # whose features are a link to another's finds it through the link)
-    record = json.dumps({"speech_background": speech})
+    record = json.dumps(
+        {
+            "speech_background": speech,
+            "positive_augmentation": positive,
+            "real_augmentation": real_aug,
+        }
+    )
     p.path("mww", "recipe.json").write_text(record)
     (out_root / "recipe.json").write_text(record)
     tasks = []
@@ -306,7 +394,7 @@ def build_features(p: Project, workers: int, log=print) -> None:
     from .hardware import worker_start
 
     with get_context(worker_start()).Pool(
-        workers, initializer=_init_worker, initargs=(background, rirs, (lo, hi))
+        workers, initializer=_init_worker, initargs=(background, rirs, (lo, hi), positive, real_aug)
     ) as pool:
         for _ in tqdm(pool.imap_unordered(_shard, tasks), total=len(tasks), desc="mww features"):
             pass
@@ -590,9 +678,11 @@ def train(
         None,
     )  # fmt: skip
     run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "recipe.json").write_text(
-        built.read_text() if built else json.dumps({"speech_background": False})
-    )
+    recipe = json.loads(built.read_text()) if built else {"speech_background": False}
+    # and the recordings fingerprint of the features (real.held_fingerprint): written before the model
+    # exists, so whatever model sits in this folder, stopped or not, is the one it describes
+    recipe["recordings"] = (p.state().get("mww-features") or {}).get("split")
+    (run_dir / "recipe.json").write_text(json.dumps(recipe))
     test = [
         "--test_tf_nonstreaming",
         "0",

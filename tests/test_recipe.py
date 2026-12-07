@@ -181,7 +181,11 @@ def test_build_features_trims_real_positives_mixed_into_the_synthetic_set(proj, 
     mww.build_features(proj, 1, log=lambda m: None)
     pos = [t for t in tasks if t[0] == "positive" and t[1] == "training"]
     assert pos and all(str(r) in t[6] for t in pos)
-    assert json.loads(proj.path("mww", "recipe.json").read_text()) == {"speech_background": True}
+    assert json.loads(proj.path("mww", "recipe.json").read_text()) == {
+        "speech_background": True,
+        "positive_augmentation": "standard",
+        "real_augmentation": "standard",
+    }
 
 
 def test_fleurs_asset_unpacks_a_tar_and_refuses_escapes(tmp_path, monkeypatch):
@@ -339,3 +343,92 @@ def test_a_model_without_a_record_never_takes_the_newer_features_record(proj):
     m.model_path(proj).write_bytes(b"tflite")  # a model from an older wakesmith
     proj.path("mww", "recipe.json").write_text('{"speech_background": true}')  # newer features
     assert not export.speech_background_used(proj)
+
+
+def test_clear_positive_augmentation_settings():
+    std = mww.augmentation_settings(["/n"], ["/r"], (0.1, 0.21))
+    assert std == mww.augmentation_settings(["/n"], ["/r"], (0.1, 0.21), "standard")
+    a = mww.augmentation_settings(["/n"], ["/r"], (0.1, 0.21), "clear")
+    assert (a["background_min_snr_db"], a["background_max_snr_db"]) == (5, 10)
+    assert a["augmentation_probabilities"]["RIR"] == 0.7
+    assert "GainTransition" not in a["augmentation_probabilities"]
+    assert (a["min_jitter_s"], a["max_jitter_s"]) == (0.1, 0.21)
+    with pytest.raises(ValueError, match="clear"):
+        mww.augmentation_settings(["/n"], ["/r"], (0.1, 0.21), "loud")
+    pytest.importorskip("microwakeword.audio.augmentation")
+    from microwakeword.audio.augmentation import Augmentation
+
+    Augmentation(**{**a, "background_paths": [], "impulse_paths": []})
+
+
+def test_clear_positives_trim_and_use_their_own_augmentation_on_synthetic_clips_only(
+    tmp_path, monkeypatch
+):
+    pytest.importorskip("mmap_ninja")
+    pytest.importorskip("microwakeword.audio.audio_utils")
+    synth, real = tmp_path / "clip_000001.wav", tmp_path / "pos__desk.wav"
+    for f in (synth, real):
+        sf.write(f, np.zeros(16000, np.float32), 16000)
+    seen, used = [], []
+    monkeypatch.setattr(mww, "trim_ends", lambda a: seen.append(len(a)) or a)
+    monkeypatch.setattr(mww, "trim_silence", lambda a: pytest.fail("clear trims only the ends"))
+
+    def aug(name):
+        f = lambda a: used.append(name) or np.zeros(48000, np.float32)
+        return type("A", (), {"augment_clip": staticmethod(f)})()
+
+    monkeypatch.setattr(mww, "_AUG", aug("std"))
+    monkeypatch.setattr(mww, "_AUG_CLEAR", aug("clear"))
+    monkeypatch.setattr(mww, "_CLEAR", frozenset({"synthetic"}))
+
+    def run():
+        used.clear()
+        seen.clear()
+        for name in ("positive", "adversarial", "real_positive", "real_negative"):
+            out = str(tmp_path / name / "validation")
+            mww._shard((name, "validation", [str(synth), str(real)], 1, 1, out, frozenset()))
+        return list(used)
+
+    # positive set: the generated clip trimmed and "clear", the real one not; every other set standard
+    assert run() == ["clear", "std"] + ["std"] * 6 and seen == [16000]
+    monkeypatch.setattr(mww, "_CLEAR", frozenset({"real"}))  # real.augmentation: clear
+    # the real clip in the positive set and the real-positive set are "clear"; nothing trimmed here
+    assert run() == ["std", "clear", "std", "std", "clear", "clear", "std", "std"] and seen == []
+
+
+def test_build_features_refuses_an_unknown_positive_augmentation(proj, monkeypatch):
+    monkeypatch.setattr(assets, "fetch", lambda a, **k: a.local)
+    proj.microwakeword.positive_augmentation = "loud"
+    with pytest.raises(ValueError, match="positive_augmentation"):
+        mww.build_features(proj, 1, log=lambda m: None)
+
+
+def test_build_features_refuses_an_unknown_real_augmentation(proj, monkeypatch):
+    monkeypatch.setattr(assets, "fetch", lambda a, **k: a.local)
+    proj.real.augmentation = "loud"
+    with pytest.raises(ValueError, match="real.augmentation"):
+        mww.build_features(proj, 1, log=lambda m: None)
+
+
+def test_a_misspelled_choice_stops_the_job_before_any_stage(proj):
+    from wakesmith import pipeline
+
+    pipeline.check_choices(proj)  # the defaults are fine
+    proj.microwakeword.positive_augmentation = "clean"
+    proj.samples.variety = "wider"
+    with pytest.raises(
+        ValueError, match=r"samples.variety: 'wider'.*positive_augmentation: 'clean'"
+    ):
+        pipeline.check_choices(proj)
+    ran = []
+    with pytest.raises(ValueError, match="samples.variety"):
+        pipeline.run(proj, log=ran.append)
+    assert ran == []
+    assert not proj.path("logs", "train.log").exists()
+
+
+def test_the_license_note_names_every_openwakeword_download(proj):
+    proj.openwakeword.enabled = True
+    note = export.license_note(proj)
+    for name in ("oww-melspectrogram", "oww-embedding"):
+        assert assets.ASSETS[name].license in note, name

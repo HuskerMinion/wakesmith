@@ -11,7 +11,8 @@ from .project import Project
 
 WEBSITE = "https://github.com/HuskerMinion/wakesmith"
 
-# TFLite metadata entry naming the feature frontend the model was trained on, for runtimes that
+# TFLite metadata entry naming the feature frontend the model is meant to run on (the project's
+# microwakeword.frontend, where its candidate was picked and its cutoff tuned), for runtimes that
 # offer more than one (zserge/microwakeword-based devices). It lives in the model file because
 # ESPHome refuses manifests with keys it doesn't know, and Home Assistant only passes the manifest
 # and model on. TFLite Micro ignores metadata.
@@ -39,7 +40,16 @@ def use_combined(p: Project, combined: bool | None = None) -> dict | None:
         raise ValueError(f"{p.name} has no combined model: run `wakesmith combine {p.name}` first")
     if combined is None:
         combined = p.microwakeword.combine
-    return info if combined else None
+    if not (combined and info):
+        return None
+    ops = info.get("operators") or ensemble.operator_count(ensemble.model_path(p))
+    if ops and ops > ensemble.DEVICE_MAX_OPERATORS:  # built before 0.4.14, from more candidates
+        raise ValueError(
+            f"{p.name}'s combined model has {ops} operators, more than the "
+            f"{ensemble.DEVICE_MAX_OPERATORS} some device runtimes load: run `wakesmith combine "
+            f"{p.name}` again (3 candidates by default), or export without the combined model"
+        )
+    return info
 
 
 def export(p: Project, combined: bool | None = None) -> list[Path]:
@@ -50,7 +60,9 @@ def export(p: Project, combined: bool | None = None) -> list[Path]:
     if p.microwakeword.enabled and src.exists():
         d = p.path("export", "microwakeword")
         d.mkdir(parents=True, exist_ok=True)
-        tag_frontend(src, d / f"{p.name}.tflite", "tflm")
+        # the front end the model was picked and its cutoff tuned on (training features are always
+        # tflm): an engine that offers both runs the model where its cutoff holds
+        tag_frontend(src, d / f"{p.name}.tflite", picked_frontend(p, both))
         manifest = {
             "type": "micro",
             "wake_word": p.display,
@@ -89,6 +101,34 @@ def export(p: Project, combined: bool | None = None) -> list[Path]:
         files.append(p.path("export", "LICENSE-NOTE.txt"))
         models.record_export(p, combined=both)
     return files
+
+
+def picked_frontend(p: Project, combined: dict | None = None) -> str:
+    """The front end the kept candidate was picked on (mww/candidates/pick.json, from 0.4.14, when that
+    candidate is still the trained model), else the project's setting: changing
+    microwakeword.frontend after training doesn't retag the model. A combined model: the pick.json
+    of the round its candidates came from (combine --previous: the round before)."""
+    if combined:
+        f = ensemble.candidates_dir(p, bool(combined.get("previous"))) / "pick.json"
+        try:
+            tag = json.loads(f.read_text()).get("frontend")
+        except (OSError, ValueError, AttributeError):
+            tag = None
+        return tag if tag in ("tflm", "zserge") else p.microwakeword.frontend
+    # this round's pick, or the round before (a stopped round brings its model back); a pick.json
+    # whose kept candidate isn't the trained model (retrained with one candidate since) says nothing
+    for d in ("candidates", "candidates.previous"):
+        f = p.path("mww", d, "pick.json")
+        try:
+            pick = json.loads(f.read_text())
+            rel = mww.model_path(p).relative_to(p.path("mww", "trained"))
+            kept = f.parent / f"s{pick['picked']}" / rel
+            if kept.read_bytes() == mww.model_path(p).read_bytes():
+                tag = pick.get("frontend")
+                return tag if tag in ("tflm", "zserge") else p.microwakeword.frontend
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return p.microwakeword.frontend
 
 
 def tag_frontend(src: Path, dst: Path, frontend: str) -> None:
@@ -175,6 +215,7 @@ def license_note(p: Project, combined: dict | None = None) -> str:
             line("oww-acav-features", "negative examples (ACAV100M features)"),
             line("oww-validation-features", "false-trigger rate estimate"),
             line("oww-melspectrogram", "frontend"),
+            line("oww-embedding", "speech embedding"),
         ]
         nc = True
     real = []

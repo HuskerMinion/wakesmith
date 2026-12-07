@@ -5,7 +5,8 @@ as a whole is licensed under the PolyForm Noncommercial License 1.0.0 (see LICEN
 changed for wakesmith: each file's header says what it was ported from and what differs.
 
 The models, voices and datasets wakesmith downloads at run time (Piper's English and German voices among them)
-are not included; their licenses are listed in the README (Licensing; Other languages) and in the
+are not included; their licenses are listed in the README (Licensing; Other languages: also Whisper,
+the MMS aligner and Common Voice), on the Data & licenses page and by `wakesmith doctor`, and in the
 LICENSE-NOTE.txt that comes with every exported model.
 
 ## piper-sample-generator (MIT)

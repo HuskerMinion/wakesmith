@@ -1,27 +1,62 @@
-## What's new in 0.4.13
+## What's new in 0.4.14
 
-**A fair test from your devices.** Takes recorded on a device come in a run at a time, and each run is
-now trained on or held out for the test as a whole: by default the first run is held out, the next
-trained on, and so on (*Takes recorded on a device*, under Device clips > Sync automatically). A run
-recorded on purpose keeps every capture with speech in it, so a held-out run counts missed calls
-honestly, which clips saved when a model fired can't.
+**German voice downloads work again.** The German voice thorsten-medium was replaced upstream on
+2026-11-09, so a new install failed its checksum. The voices and datasets wakesmith downloads from
+Hugging Face now come from a fixed version of their source, so a later change there can't break new
+installs.
 
-**Candidates that fire too soon are passed over.** Each microWakeWord candidate is now timed on the
-synthetic test clips at the project's cutoff, and one that typically fires before the wake word has
-ended (which would cut the start of the command) is passed over while another candidate is left.
+**A better pick among candidates.** Candidates are now compared at matched false-trigger rates (each
+at its own cutoff, for a few false-trigger budgets) instead of at one fixed cutoff, where the
+candidate that caught the least often looked best. With at least 8 held-out takes recorded on a
+device in the pick half, the pick counts the takes each candidate catches first.
 
-**Training leaves a full GPU alone.** An NVIDIA GPU another program has nearly filled (under 5 GB
-free: another trainer, a local LLM) is no longer given microWakeWord candidates, openWakeWord training
-or Whisper, which ran out of memory there; if every GPU is that full, the one with the most room is
-used. Unlike NVIDIA cards are checked only with CUDA_DEVICE_ORDER=PCI_BUS_ID set.
+**Combined models that more devices can run.** The combined model now averages its candidates with
+one concatenation and one fully connected layer, ops a single microWakeWord model already uses, so
+device runtimes that load only those can run it. By default it takes the kept candidate and the next
+2 best, and it is refused when it would need more than 256 operators. A combined model built
+before 0.4.14 keeps the old layout: run *Combine* (`wakesmith combine`) again and export it again for
+devices; one over 256 operators (4 or more candidates) is refused when you export it (a training
+run exports the kept candidate instead, with a warning), so combine 3.
 
-**Clips arriving during training.** A wake word whose own training is running now syncs its newly
-arrived device clips when the job ends, instead of waiting for the next clip or the daily sync.
+**The front end travels with the model.** The exported microWakeWord model records the front end its
+cutoff was tuned on (the project's `microwakeword.frontend`, `tflm` or `zserge`) in its metadata
+(`mww_feature_frontend`), so engines that offer both can run it where the cutoff holds. The tag
+is the front end the candidates were picked on, even if the setting changes later (for a pick
+made before 0.4.14, the current setting).
+
+**Device clips.** The Device clips list shows what each clip was saved as and its file name (clips the
+speech gate held back show as "held back"), and filters by kind; deleted clips are listed. A device clip
+saved within a minute of a take recorded on that device (10 s on another one) goes with that take, to
+training or to the test (it may be the same call; one between a training take and a test take is left
+out), checked again for the clips in use by every training run that includes *Your recordings* (a run
+that builds the features prepares the recordings first, features and models built from other recordings
+are built again before anything is tested, and the test never scores a model on recordings other than
+the ones it was trained beside), so the split can differ from 0.4.13's; a take run recorded at the same
+time on two devices gets one role (a take of a call another device recorded in the other role isn't
+brought in). *Use the labeled clips* is now refused while a job of that word runs (use it after the job
+ends). A word syncing from the Device upload folder can also remove a deleted clip's original. Device
+upload now accepts clips the device's speech gate held back, and room audio (up to 10 minutes a file, 2
+GB per device) kept for scoring only, never imported for training. An upload can now also get 503 (every
+slot busy for 30 s) or 408 (stalled for 60 s, or over 5 minutes): send it again. *Mark who's speaking*
+records who says each clip, one clip at a time (keys 1-9, 0, X), for tools that tell voices apart;
+training doesn't use it.
+
+**Without systemd** (in a container, say), the daily sync control says so plainly and gives the cron
+line to use instead.
+
+**Experimental settings** (defaults unchanged): `microwakeword.positive_augmentation: clear` and
+`real.augmentation: clear`, a lighter augmentation for the wake phrase clips that trims only the quiet
+at each clip's ends; `samples.variety: wide`, slower and punctuated synthetic speech, for clips
+generated from then on (train again from *Synthetic speech* to use it on an existing word).
+
+Models and features built by 0.4.13 or older are built again on the first training run after updating
+that prepares *Your recordings* (a full retrain of that wake word); until then they stay as they are.
 
 To update: the Update button on the Hardware page, or by hand:
-`uv tool install --python 3.12 --force ./wakesmith-0.4.13-py3-none-any.whl`, then `wakesmith setup`.
+`uv tool install --python 3.12 --force ./wakesmith-0.4.14-py3-none-any.whl`, then `wakesmith setup`.
 
-Earlier: device clips as they arrive, sorting, deleting and trimming them, and takes recorded on
+Earlier: a fair test from device takes, candidates that fire too soon passed over and training that leaves a full GPU alone in
+[0.4.13](https://github.com/HuskerMinion/wakesmith/releases/tag/v0.4.13), device clips as they arrive, sorting, deleting and trimming them, and takes recorded on
 the device in [0.4.12](https://github.com/HuskerMinion/wakesmith/releases/tag/v0.4.12),
 a training recipe that catches about twice as many real calls, recordings at any sample rate and the
 "misses hide" note in

@@ -16,8 +16,9 @@ from pathlib import Path
 
 from . import assets, languages
 from .project import Project, load
-from .tts.generate import count_clips, generate
+from .tts.generate import WIDE_LENGTH_SCALES, VoiceSettings, count_clips, generate, punctuated
 
+VARIETIES = ("standard", "wide")
 SPLITS = {
     "positive": [("positive_train", "positive"), ("positive_test", "positive_test")],
     "negative": [("negative_train", "negative"), ("negative_test", "negative_test")],
@@ -35,6 +36,14 @@ def phrases_for(p: Project, part: str) -> list[str]:
 def run_part(p: Project, part: str, device: str, batch_size: int) -> dict:
     stats = {"written": 0, "failed": 0}
     texts = phrases_for(p, part)
+    if p.samples.variety not in VARIETIES:
+        raise ValueError(
+            f"samples.variety: {p.samples.variety!r} (want one of {', '.join(VARIETIES)})"
+        )
+    settings = None
+    if p.samples.variety == "wide":
+        texts = punctuated(texts)
+        settings = VoiceSettings(length_scales=WIDE_LENGTH_SCALES)
     models = [assets.ASSETS[assets.TTS_MODELS[m]] for m in p.tts_models]
     for a in models:
         assets.fetch(a)
@@ -61,6 +70,7 @@ def run_part(p: Project, part: str, device: str, batch_size: int) -> dict:
                 device=device,
                 batch_size=batch_size,
                 seed=seed,
+                settings=settings,
                 on_progress=report,
                 espeak=languages.get(p.language).espeak,
             )

@@ -98,11 +98,15 @@ runs finish** in the Queue panel adds a desktop notification.
    RAM and GPU memory. A Quick test takes about 8 minutes with a GPU and 20 on six CPU cores; a
    Standard model about 15 minutes with a GPU. A Standard run trains three microWakeWord candidates
    (side by side, one per card, with two or more GPUs and the free memory for them; an NVIDIA card with
-   under 5 GB free is left alone) and keeps the one with the fewest false
-   triggers on half of your held-out recordings, among those that catch at least 70% as many takes as
-   the best one (runs of one recipe differ a lot), passing over candidates that typically fire before
+   under 5 GB free is left alone) and keeps the one that catches the most of half of your held-out
+   recordings at a matched number of false triggers (each candidate at its own cutoff for a few
+   false-trigger budgets, from 0.4% to 4% of the other clips: runs of one recipe differ a lot, and at one
+   fixed cutoff the seed that scores lowest overall always looks best), passing over candidates that typically fire before
    the phrase ends while another is left; its results come from the other half, which played
-   no part in choosing, so the choice doesn't flatter them.
+   no part in choosing, so the choice doesn't flatter them. Once that half holds at least 8 held-out
+   takes recorded on a device (*Takes recorded on a device*), takes caught are counted on those alone:
+   a run recorded on purpose keeps every call, while device clips are only the calls the old model
+   caught. The test shows them as their own set.
    Start another run while one is going and it waits in the queue; finished and failed runs show a
    notice, in the browser too if you allow it.
 
@@ -138,6 +142,13 @@ runs finish** in the Queue panel adds a desktop notification.
    all; a wake word made with an earlier wakesmith keeps the real-clip copies (and microWakeWord's
    weight) saved in its `project.yaml`, for both model types (`real:` for microWakeWord,
    `openwakeword:` for openWakeWord), and gets the rest on its next training run.
+   Experimental: `microwakeword: positive_augmentation: clear` gives the synthetic phrase clips their
+   own, lighter augmentation (background 5-10 dB under the phrase, more room echo, less EQ and
+   distortion, the quiet before and after each clip trimmed first); `standard` (the default) treats them like every
+   other set; `real: augmentation: clear` does the same for your real wake-phrase clips. `samples: variety: wide` (experimental) generates slower speech as well and reads each
+   phrase with punctuation ("hey, jarvis", "hey jarvis?"), for pauses and intonation closer to real
+   calls; it applies to clips generated from then on: for a project whose clips are made already,
+   train again from the first stage (*Generate*) to use it.
 5. **Results and export.** Caught and false triggers at every cutoff, broken down by test set (your
    recordings, device clips, sound-alikes...) so a weak spot shows even when the totals look fine,
    every run side by side, then a `.tflite` with its manifest for ESPHome (plus a YAML snippet)
@@ -157,9 +168,11 @@ runs finish** in the Queue panel adds a desktop notification.
    triggers, one set of candidates combined caught 21 takes said nearby, 144 said far away and 186
    said over TV, against 18, 123 and 163 for the best single candidate; another round's combined
    model did no better than its best single one. So check it on Results before choosing it. It is
-   tested next to the single model there, about 3x the size with 3x the tensor arena, and runs anywhere a
-   single microWakeWord model runs (`wakesmith export PROJECT --combined`). A new Standard run keeps
-   the previous round's candidates (their weights and models, a few hundred KB each) and combined
+   tested next to the single model there, about 3x the size with 3x the tensor arena, and uses only the
+   operator types a single model uses (`wakesmith export PROJECT --combined`). Some device runtimes
+   load at most 256 operators per model, about 3 candidates' worth, so wakesmith combines at most the
+   kept candidate and the next 2 best by default and refuses a combined model over that. A new Standard run keeps
+   the previous round's candidates (their weights, models and recipe, a few hundred KB each) and combined
    model in `mww/*.previous`; `wakesmith combine PROJECT --previous` combines that round.
 
 ![Results: the cutoff in everyday terms, and every run side by side](docs/images/compare.png)
@@ -297,13 +310,17 @@ such clips (a `.json` next to each with `at`, `device`, `model`, `score` is read
 Whisper in the background (installed with wakesmith; faster-whisper, Home Assistant's engine, is used
 when it's installed). Clips whose transcript has none of the phrase's words are labeled "not the phrase"
 by themselves; the rest wait under *Listen*, because only a person can tell a call from the TV saying the
-phrase. *Quick check* plays them one at a time (Y the phrase, N not the phrase, L leave out). With clips
-from more than one device, *Device* narrows the list (and Quick check) to one. The trash button (press
+phrase. *Quick check* plays them one at a time (Y the phrase, N not the phrase, L leave out). Each clip shows what the device saved it as (wake, near miss, mistake, noise) and its file
+name (the full path to the original on hover). With clips from more than one device, *Device* narrows the
+list (and Quick check) to one, and *Saved as* to one kind. *Deleted clips* lists the ones deleted, with
+the original's path and whether it was removed. The trash button (press
 twice; not while the word is training or syncing) deletes a clip for good: it leaves training at once,
 and the next import or sync skips it. The scissors button trims one: drag where it starts and ends, play
 the part kept, save. The clip itself stays whole; *Use the labeled clips* trains and tests on the part
-kept, so press it again after trimming clips it already used. Then choose where the held-out days start,
-*Use the labeled clips*, and *Retrain from recordings*, or let *New version* do all of that (below).
+kept, so press it again after trimming clips it already used. Then choose where the held-out days start
+(a clip saved within a minute of a take recorded on the device goes the way that take goes),
+*Use the labeled clips* (not while a job of the word runs: it says so, use it after), and *Retrain from recordings*, or let
+*New version* do all of that (below).
 From the command line:
 `wakesmith clips import|transcribe|accept|status|apply PROJECT ...`.
 
@@ -311,11 +328,15 @@ To keep up without doing that by hand, fill in *Sync automatically* on the same 
 clips arrive in, the start of the `model` name your devices write for this word (a shared folder holds
 every word's clips), and optionally the time the current model went live. *Sync now* brings in only the
 clips not seen before and transcribes them; *Every day at* runs the same for every wake word with a
-folder set (a systemd user timer); *As clips arrive* (on by default) syncs a word a minute after a
+folder set (a systemd user timer; where there is none, in a container for example, the page says so and
+gives the cron line to use instead: `wakesmith clips sync-all`, through `docker exec` in Docker); *As clips arrive* (on by default) syncs a word a minute after a
 device sends it a clip through *Device upload* (below), while wakesmith is running: for a burst, a
 minute after its last clip but at most 10 after its first; a word whose own job is running syncs when
 the job ends. Two words on one device share a folder: give each its own model name and each takes only
-its clips. The folder is only read. The Wake words card shows how many clips wait for you. From the
+its clips. The folder is only read: each clip is copied in, so once it is listed its original isn't
+needed any more. When the folder is wakesmith's own *Device upload* folder, *Deleting a clip removes its
+original too* (off by default) deletes the original's .wav and .json along with the clip, unless another
+wake word syncing from that folder hasn't brought it in yet. The Wake words card shows how many clips wait for you. From the
 command line: `wakesmith clips sync PROJECT [--from DIR] [--model-prefix NAME] [--since TIME]
 [--transcribe-device auto|cpu|xpu:N|cuda:N] [--save]`, `wakesmith clips sync-all`, and `wakesmith clips
 schedule [--at 03:30] [--off] [--status]` (log: `clips-sync.log` next to the projects). With `auto`,
@@ -336,18 +357,38 @@ WAV, at most 2 MB) and `meta` (JSON with `name`, `device`, `kind` = wake, nearmi
 `at` in UTC like `2026-10-12T21:33:01Z`, `model`, and optionally `slot`, `score`, `cutoff`); `GET
 /api/clips/ping` checks a token. Answers: 200 `{"ok": true, "stored": "<path>"}` (with `"duplicate":
 true` when that device already sent a clip of that name: sending again is harmless), 400 for audio or
-meta it can't use (the message says which), 401 for a missing or wrong token, 413 for audio over 2 MB. A
-device can also send takes of the phrase recorded on purpose (a person starts a run of captures on the
-device): `kind` = take, with `word` (the wake word's model name) in place of `model`, and optionally
-`run` (one id per run; without one, a device's takes less than 10 minutes apart count as one run (a take
-without `at` is timed by when its file arrived)), `index` (the capture's number), `frame` and `front`
-(which audio the device recorded). Sync puts takes straight into that word's recordings (*Record here*),
-with no listening needed, a run at a time: *Takes recorded on a device* under *Sync automatically* holds
-the first run out for the test, trains on the next, and so on (or trains on every run, or holds every
-run out). A run recorded on purpose keeps every capture with speech in it, so a held-out run counts
-missed calls honestly, which clips saved when a model fired can't. Each run keeps the role it got when
-its first take came in. The upload token lets a device add training takes: give it only to your own
-devices.
+meta it can't use (the message says which), 401 for a missing or wrong token, 413 for audio over 2 MB,
+503 when other uploads have kept every slot (4) busy for 30 s, 408 when the upload itself stalls for
+60 s or takes over 5 minutes (send it again in both cases). A device can also send takes of the phrase
+recorded on purpose (a person starts a run of captures on the device): `kind` = take, with `word` (the
+wake word's model name) in place of `model`, and optionally `run` (one id per run; without one, a
+device's takes less than 10 minutes apart count as one run (a take without `at` is timed by when its
+file arrived)), `index` (the capture's number), `frame` and `front` (which audio the device recorded).
+Sync puts takes straight into that word's recordings (*Record here*), with no listening needed, a run at
+a time: *Takes recorded on a device* under *Sync automatically* holds the first run out for the test,
+trains on the next, and so on (or trains on every run, or holds every run out). A run recorded on
+purpose keeps every capture with speech in it, so a held-out run counts missed calls honestly, which
+clips saved when a model fired can't. Each run keeps the role it got when its first take came in; a run
+recorded at the same time on another device (its take within 10 s of one there) gets that run's role,
+and a take of a call another device recorded in the other role isn't brought in. A device clip saved
+within a minute of a take from the same device (10 s, from another device that heard it) goes with that
+take (as it is set now: a training run that includes *Your recordings* checks the clips in use again; a
+run that builds the features prepares the recordings first, and features and models built from other
+recordings than the ones prepared now are built again before anything is tested, and the test never
+scores a model on recordings it wasn't trained beside; a run that starts later notes when the clips in
+use changed since and says to train again from *Your recordings*): it may be the same call, which
+mustn't be trained on in one and tested in the other. One saved between a training take and a test take
+is left out of both. The upload token lets a device add training takes: give it only to your own
+devices. Two more kinds are taken: `gated` (a clip the device's speech gate held back) and `ambient`
+(room audio recorded on purpose, no `model`, up to 24 MB a file (10 minutes with room to spare), at most
+2 GB kept per device; past that the upload gets 413 until some is removed). Room audio is stored under
+`<device>/ambient/` for scoring tools and is never imported as a clip.
+
+**Who's speaking.** *Mark who's speaking* (Device clips) walks the clips one at a time and records who
+says each one (keys 1-9 for the names, 0 for someone else, X for can't tell), for tools that tell voices apart;
+training doesn't use it. When `devices/speaker_order.txt` lists clip ids (a voice tool's suggestions),
+it walks only those. A project folder keeps these names, and each clip's original file path, on your
+machine: keep that in mind before sharing a project folder.
 
 **Versions.** Every round of training is a version of its wake word (v1, v2, ...), with a short note on
 what it tried; the wake words page shows one row per word and folds out its versions. *New version* (a
@@ -399,8 +440,9 @@ community model fired on 30 at the same threshold (21 at the 0.99 it runs at on 
 **Other microWakeWord engines can disagree.** Some devices run
 [zserge/microwakeword](https://github.com/zserge/microwakeword), a pure-Go engine whose audio front
 end approximates ESPHome's. `wakesmith test --frontend zserge` scores on that front end, and
-exported models record the front end they were trained on in their metadata
-(`mww_feature_frontend`), so such engines can pick the matching one.
+exported models record the front end their cutoff was tuned on (the project's
+`microwakeword.frontend`: `tflm` or `zserge`) in their metadata (`mww_feature_frontend`), so such
+engines can run them on the matching one.
 
 **microWakeWord against vsWakeWord.** vsWakeWord is Kiosk Satellite's own engine (a phoneme
 recognizer plus a matcher); these rows use its bundled models. Both engines run as Kiosk Satellite
@@ -556,7 +598,7 @@ list each item and its license. The default **personal** data profile uses datas
 features: CC BY-NC-SA 4.0), so models trained with it are for personal use. The background talk
 (Google FLEURS) is CC BY 4.0. Common Voice is CC0; the aligner that cuts phrases out of it (MMS,
 through torchaudio) has CC BY-NC 4.0 weights. Whisper (large-v3-turbo, MIT, through Hugging Face
-transformers) is downloaded the first time it listens, for the listening check and device clips; it
+transformers, or its faster-whisper conversion, MIT, when that is installed) is downloaded the first time it listens, for the listening check and device clips; it
 only decides which clips to use. Every export includes a LICENSE-NOTE.txt listing what that model
 was trained on.
 

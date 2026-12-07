@@ -372,6 +372,7 @@ SETTING_KEYS = {
         "negative_weight",
         "negative_penalty",
         "trim_silence",
+        "augmentation",
     ),
     "commonvoice": ("enabled", "train"),
     "microwakeword": (
@@ -387,6 +388,7 @@ SETTING_KEYS = {
         "speech_background",
         "min_trailing_s",
         "max_trailing_s",
+        "positive_augmentation",
     ),
     "openwakeword": ("enabled", "steps", "threshold", "real_copies", "real_negative_copies"),
 }

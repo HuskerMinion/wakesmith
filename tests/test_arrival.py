@@ -249,7 +249,7 @@ def test_delete_endpoint(client, home, monkeypatch):
     assert client.post(url, json={"ids": [cid]}).status_code == 409
     monkeypatch.setattr("wakesmith.jobs.busy", lambda p: False)
     r = client.post(url, json={"ids": [cid]})
-    assert r.status_code == 200 and r.json() == {"deleted": 1}
+    assert r.status_code == 200 and r.json() == {"deleted": 1, "removed": 0, "kept": 0}
 
 
 def test_page_has_the_filter_delete_and_arrival_setting():

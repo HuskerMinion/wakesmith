@@ -3,9 +3,11 @@ in its own process, so TensorFlow never loads into the server or the pipeline).
 
 Each candidate's best weights are loaded into microWakeWord's mixednet with the flags wakesmith trains
 with (mww.MODEL_ARGS), turned into its streaming internal-state form, and all of them are called on one
-shared input; the output is the mean of their probabilities. Export and int8 quantization are
-microWakeWord's own, as for a single model, so the file runs anywhere a single model runs (ops: the
-usual ones plus ADD and MUL).
+shared input; the output is the mean of their probabilities, taken as a CONCATENATION of them and one
+FULLY_CONNECTED with fixed weights 1/N. Export and int8 quantization are microWakeWord's own, as for a
+single model, so the file uses only the ops every single model has: device runtimes that implement
+just those (no ADD or MUL, e.g. a pure-Go one) run it, where Keras' Average (ADD + MUL) gave a model
+that loads but scores 0. Every FULLY_CONNECTED keeps a bias tensor, since some runtimes always read one.
 
 usage (cwd = the project's mww folder, so training.yaml's relative feature paths work):
   python -m wakesmith.ensemble_build OUT_DIR WEIGHTS.h5 WEIGHTS.h5 [...]
@@ -102,7 +104,17 @@ def build(
         name="input_audio",
     )
     outs = [s(x) for s in streams]
-    y = tf.keras.layers.Average(name="mean_probability")(outs) if len(outs) > 1 else outs[0]
+    if len(outs) > 1:
+        cat = tf.keras.layers.Concatenate(axis=-1, name="probabilities")(outs)
+        mean = tf.keras.layers.Dense(1, name="mean_probability")
+        y = mean(cat)
+        # weights 1/N; the bias is tiny but not 0, as the converter drops an all-zero bias (and some
+        # runtimes' FULLY_CONNECTED always reads one): 1e-5 is far under one step of the uint8 output
+        mean.set_weights(
+            [np.full((len(outs), 1), 1.0 / len(outs), np.float32), np.full(1, 1e-5, np.float32)]
+        )
+    else:
+        y = outs[0]
     combined = tf.keras.Model(x, y, name="combined")
 
     saved = os.path.join(out, "stream_state_internal")

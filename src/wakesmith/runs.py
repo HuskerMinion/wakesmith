@@ -41,6 +41,7 @@ def _settings(p: Project) -> dict:
                 "speech_background",
                 "min_trailing_s",
                 "max_trailing_s",
+                "positive_augmentation",
             )
         },
         "openwakeword": {
@@ -65,6 +66,7 @@ def _settings(p: Project) -> dict:
                 "negative_weight",
                 "negative_penalty",
                 "trim_silence",
+                "augmentation",
             )
         },
     }

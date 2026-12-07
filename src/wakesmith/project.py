@@ -41,6 +41,12 @@ class Samples:
     # training (clipcheck.py): a voice that says "hey jarvus" exactly like "hey jarvis" teaches the model
     # to ignore its own wake word. Needs a GPU (~30 min for 27,500 clips on one card).
     check_negatives: bool = True
+    # speech variety of the synthetic clips (phrase and sound-alikes alike): "standard", or "wide"
+    # (experimental): slower speaking speeds as well (up to 1.7x as long) and each text also read with
+    # punctuation ("hey, jarvis", "hey jarvis?", "hey... jarvis"), which changes its pauses and
+    # intonation. Real calls are slower and more varied than the standard clips. New clips only:
+    # clips already generated are kept
+    variety: str = "standard"
 
 
 @dataclass
@@ -60,6 +66,10 @@ class Real:
     # microWakeWord: cut the quiet out of real clips before training (WebRTC voice detection, as
     # Wake Word Studio does), so a device's lead-in and tail don't teach the model silence
     trim_silence: bool = True
+    # microWakeWord: augmentation of the real wake-phrase clips (experimental): "standard", or "clear"
+    # (as microwakeword.positive_augmentation: background 5-10 dB under the phrase, more room echo,
+    # less EQ and distortion). Real not-the-phrase clips keep "standard"
+    augmentation: str = "standard"
 
 
 @dataclass
@@ -107,6 +117,12 @@ class MicroWakeWord:
     # after the phrase ends): 0.10-0.21 fires 20-50 ms sooner than microWakeWord's 0.195-0.205
     min_trailing_s: float = 0.10
     max_trailing_s: float = 0.21
+    # augmentation of the synthetic positives: "standard" (as every other set: background up to 5 dB
+    # louder than the phrase) or "clear" (experimental: background 5-10 dB under the phrase, more room
+    # echo, less EQ and distortion, and each clip's quiet trimmed off first, so the quiet after the
+    # phrase is min/max_trailing_s exactly). Another trainer's positives built that way were most of
+    # its lead over wakesmith in one house's tests; the sound-alikes and real clips keep "standard"
+    positive_augmentation: str = "standard"
     # Feature frontend of the devices the model is for, used by `wakesmith test` and review:
     # "tflm" (ESPHome, microWakeWord's own runtime) or "zserge" (zserge/microwakeword, pure Go).
     frontend: str = "tflm"
@@ -155,6 +171,9 @@ class Devices:
     # as a test set (every capture kept, so misses count honestly), trains on the next, and so on;
     # "train" or "test": every run
     takes: str = "alternate"
+    # deleting a device clip also removes its original, when this word syncs from the Device upload
+    # folder (wakesmith wrote those files; any other folder is only read) and no other word needs it
+    remove_originals: bool = False
 
 
 @dataclass

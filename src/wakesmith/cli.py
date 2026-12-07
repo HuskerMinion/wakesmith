@@ -208,15 +208,23 @@ def test(
         raise typer.BadParameter("mww, oww or all", param_hint="--kind")
     p = project.load(project_)
     sha = hashlib.sha256(model.read_bytes()).hexdigest()[:8] if model else ""
+    failed = False
     for k in ("mww", "oww") if kind == "all" else (kind,):
         fe = (frontend or "own") if k == "mww" else "own"
         out = p.path("results", "files", f"{k}-{fe}-{sha}.json") if model else None
-        r = evaluate.score(
-            p, k, model, frontend, report_half=model is None and frontend is None, out=out
-        )
+        try:
+            r = evaluate.score(
+                p, k, model, frontend, report_half=model is None and frontend is None, out=out
+            )
+        except ValueError as e:  # e.g. the model was trained beside other recordings
+            typer.echo(f"{k}: {e}", err=True)
+            failed = True
+            continue
         typer.echo(evaluate.format_table(r))
         if out:
             typer.echo(f"saved in {out}")
+    if failed:
+        raise typer.Exit(1)
 
 
 @app.command()
@@ -253,7 +261,8 @@ def export(
 def combine(
     project_: str = typer.Argument(..., metavar="PROJECT"),
     candidates: str = typer.Option(
-        "", help="candidate numbers, e.g. 1,2,3 (default: every one that finished)"
+        "",
+        help="candidate numbers, e.g. 1,2,3 (default: the kept one and the next 2 best; at most about 3 fit a device)",
     ),
     test: bool = typer.Option(True, help="score it on the held-out recordings afterwards"),
     previous: bool = typer.Option(
@@ -394,7 +403,7 @@ def clips_import(
     bad = f"; {r['unreadable']} unreadable, left out" if r.get("unreadable") else ""
     tk = f"; {r['takes']} takes recorded on a device, into recordings" if r.get("takes") else ""
     if r.get("takes_refused"):
-        tk += f"; {r['takes_refused']} take(s) left out (silent, too short or too long)"
+        tk += f"; {r['takes_refused']} take(s) left out (silent, too short or too long, or a call another device recorded in the other role)"
     typer.echo(f"{r['added']} clips added ({r['known']} already there{bad}{tk})")
 
 
@@ -439,9 +448,17 @@ def clips_apply(
     holdout_from: str = typer.Option(..., help="ISO time; labeled clips from then on are held out"),
 ) -> None:
     """Write the labeled clips into the project's training data (then train --from real)."""
-    from . import project, rounds
+    from . import jobs, project, rounds
 
-    typer.echo(json.dumps(rounds.apply(project.load(project_), holdout_from), indent=1))
+    p = project.load(project_)
+    with rounds.index_lock(p):  # as the page: a job started after the check waits for the clips
+        with jobs._locked():
+            running = jobs.busy(p)
+        if running:  # training reads devices/pos and neg: never replaced under it
+            typer.echo("a job of this wake word is running; use the clips after it ends", err=True)
+            raise typer.Exit(1)
+        out = rounds.apply(p, holdout_from)
+    typer.echo(json.dumps(out, indent=1))
 
 
 DEVICE_HELP = (
@@ -526,8 +543,15 @@ def clips_schedule(
     """Run `clips sync-all` every day (a systemd user timer; log in <projects>/clips-sync.log)."""
     import subprocess
 
-    from . import clipsync
+    from . import clipsync, jobs
 
+    if not jobs.systemd_user_manager():
+        if show or off:
+            typer.echo("daily device-clip sync: off")
+        typer.echo(jobs.NO_SYSTEMD)
+        if not (show or off):
+            raise typer.Exit(1)
+        return
     try:
         if show:
             s = clipsync.status()

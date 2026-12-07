@@ -285,6 +285,10 @@ def delete(p: Project, kind: str, name: str) -> None:
     rows, held = _rows(d), _held(d)  # read first: a labels.csv that can't be read leaves the take
     path(p, kind, name).unlink()
     _write(d, [r for r in rows if r["file"] != name], held - {name})
+    if kind == "pos":  # a device take: its entry stops naming the file, which a new take may reuse
+        from . import takes
+
+        takes.forget_file(p, name)
 
 
 @_serial

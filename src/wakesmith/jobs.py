@@ -192,18 +192,38 @@ def running_anywhere() -> Project | None:
     return busy[0] if busy else None
 
 
+# what the daily device-clip sync (clipsync.install) says where it can't be set up
+NO_SYSTEMD = (
+    "The daily sync needs a systemd user manager, and there is none here (in a container, for"
+    " example). Run it from cron instead, e.g. every day at 03:30: 30 3 * * * wakesmith clips"
+    " sync-all (in Docker, from the host: docker exec CONTAINER wakesmith clips sync-all)."
+    " As clips arrive works without it, while wakesmith is running."
+)
+
+
+def systemd_user_manager() -> bool:
+    """A systemd user manager is running, so units and timers can be started under it (False in a
+    container without one, or without systemctl at all)."""
+    if not shutil.which("systemctl"):
+        return False
+    try:
+        r = subprocess.run(
+            ["systemctl", "--user", "is-system-running"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.stdout.strip() in ("running", "degraded")
+
+
 def _systemd_user() -> bool:
     """A systemd user manager we can start units under (not in a container without one)."""
     if os.environ.get("WAKESMITH_JOB_SYSTEMD", "") == "0" or not shutil.which("systemd-run"):
         return False
-    r = subprocess.run(
-        ["systemctl", "--user", "is-system-running"],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    return r.stdout.strip() in ("running", "degraded")
+    return systemd_user_manager()
 
 
 def detach(cmd: list[str], out, env: dict | None = None) -> None:

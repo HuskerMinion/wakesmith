@@ -40,13 +40,14 @@ from . import (
     models,
     mww,
     oww,
+    rounds,
     runs,
     synth,
     sysstat,
     verdict,
 )
 from .project import Project
-from .real import RealData
+from .real import RealData, held_fingerprint
 
 STAGES = [
     "generate",
@@ -108,6 +109,80 @@ def rebuild_first(p: Project, stages: list[str]) -> list[str]:
     return [s for s in STAGES if s in want]
 
 
+def check_choices(p: Project) -> None:
+    """ValueError naming any setting that takes one of a few words and has another one."""
+    from . import mww, synth
+
+    bad = [
+        f"{name}: {value!r} (want one of {', '.join(ok)})"
+        for name, value, ok in (
+            ("samples.variety", p.samples.variety, synth.VARIETIES),
+            (
+                "microwakeword.positive_augmentation",
+                p.microwakeword.positive_augmentation,
+                mww.POSITIVE_AUGMENTATIONS,
+            ),
+            ("real.augmentation", p.real.augmentation, mww.POSITIVE_AUGMENTATIONS),
+            ("microwakeword.frontend", p.microwakeword.frontend, ("tflm", "zserge")),
+        )
+        if value not in ok
+    ]
+    if bad:
+        raise ValueError(f"{p.name}/project.yaml: " + "; ".join(bad))
+
+
+FEATURES = ("mww-features", "oww-features")
+TRAINED_ON = {"mww-train": "mww-features", "oww-train": "oww-features"}
+
+
+def _redo_stale(p: Project, stages: list[str], say) -> list[str]:
+    """`stages` with the built stages added that hold another split of the recordings than real/ holds
+    now: the features (built from real/) and the models (trained on the features). Without them, a
+    model could be tested on a clip it learned from (a device clip that moved to the test with its
+    take, a take switched to test). Called before a run, and again once its real stage has prepared
+    the recordings."""
+    st, now = p.state(), held_fingerprint(p)
+    add: set[str] = set()
+    for f, t in (("mww-features", "mww-train"), ("oww-features", "oww-train")):
+        if not enabled(p, f) or now is None:
+            continue
+        fs, ts = st.get(f) or {}, st.get(t) or {}
+        # done, or stopped/failed with the earlier one left in place (its record kept)
+        built = lambda e: e.get("status") == "done" or e.get("split") is not None
+        if f not in stages and built(fs) and evaluate.built_from_other(fs, st, now):
+            add.add(f)
+        kind = t.split("-")[0]  # the model's own record (its folder), not the stage's
+        # (a model in place from other recordings is trained again whatever its stage says: stopped
+        # first runs after updating leave one with no record of the stage)
+        if t not in stages and (
+            (f in add and built(ts)) or evaluate.model_from_other(p, kind, now)
+        ):
+            add.add(t)
+    for f, t in (("mww-features", "mww-train"), ("oww-features", "oww-train")):
+        # a model trained in this run on features that aren't whole (stopped or failed): built first
+        fs = st.get(f) or {}
+        if (
+            (t in stages or t in add)
+            and f not in stages
+            and enabled(p, f)
+            and fs
+            and fs.get("status") != "done"
+        ):
+            add.add(f)
+    if not add:
+        return stages
+    if add & set(FEATURES) and "check-clips" not in stages:
+        add.add("check-clips")  # the features leave out what Whisper heard as the phrase
+    say(
+        "built from other recordings than these, by an older wakesmith or not finished, so built again: "
+        + ", ".join(s for s in STAGES if s in add)
+    )
+    stages = [s for s in STAGES if s in stages or s in add]
+    if extra := rebuild_first(p, stages):
+        stages = [s for s in STAGES if s in stages or s in extra]
+    return stages
+
+
 def run(
     p: Project,
     first: str = STAGES[0],
@@ -116,6 +191,7 @@ def run(
 ) -> None:
     if assets.update_underway():
         raise RuntimeError(assets.UPDATE_UNDERWAY)
+    check_choices(p)  # a misspelled setting stops here, not after an hour of clips
     logf = p.path("logs", "train.log")
     logf.parent.mkdir(parents=True, exist_ok=True)
 
@@ -129,7 +205,30 @@ def run(
     if extra := rebuild_first(p, stages):
         say(f"rebuilding what archiving removed first: {', '.join(extra)}")
         stages = [s for s in STAGES if s in stages or s in extra]
-    if {"mww-features", "oww-features"} & set(stages) and "check-clips" not in stages:
+    stages = _redo_stale(p, stages, say)
+    if any(f in stages and enabled(p, f) for f in FEATURES) and "real" not in stages:
+        # the features read the recordings as they are (the microWakeWord negatives straight from
+        # their folders): prepared in the same run, so the test sets match what they leave out
+        stages = [s for s in STAGES if s in stages or s == "real"]
+    if "real" in stages and "commonvoice" not in stages and enabled(p, "commonvoice"):
+        # the real stage empties real/; the Common Voice takes in real/train come back with this
+        stages = [s for s in STAGES if s in stages or s == "commonvoice"]
+    # once the recordings are prepared (the last of these stages), what was built from others is redone
+    prep_end = next((s for s in ("commonvoice", "real") if s in stages and enabled(p, s)), None)
+    may_redo = prep_end is not None and any(
+        (e := p.state().get(s) or {}).get("status") == "done" or e.get("split") is not None
+        for s in (*FEATURES, *TRAINED_ON)
+    )
+    if (
+        "real" not in stages
+    ):  # the recordings as prepared: Use the labeled clips since isn't in them yet
+        made = (p.state().get("real") or {}).get("devices")
+        if made and made != rounds.split_fingerprint(p):
+            say(
+                "note: the device clips in use changed since the recordings were prepared: train again "
+                "from Your recordings to use them"
+            )
+    if any(f in stages and enabled(p, f) for f in FEATURES) and "check-clips" not in stages:
         # the features leave out what Whisper heard as the phrase: clips not checked yet (a project
         # from before the check, or clips made again) are checked first; nothing to do otherwise
         stages = [s for s in STAGES if s in stages or s == "check-clips"]
@@ -140,7 +239,7 @@ def run(
         gpu_stages.add("conversational")
     if not (p.samples.check_negatives and clipcheck.todo(p)):
         gpu_stages.discard("check-clips")  # nothing to hear: the stage only says so
-    if gpu_stages & set(stages):
+    if gpu_stages & set(stages) or may_redo:  # a model trained again needs the GPU too
         hw, problem = hardware.detect_safe()
         if problem:
             say(f"warning: {problem}; using the CPU")
@@ -156,9 +255,20 @@ def run(
         f"hardware: {hw.accel}, {len(hw.gpus)} GPU(s), {hw.cpus} CPUs, "
         f"{hw.ram_free_gb:.0f}/{hw.ram_gb:.0f} GB RAM free; stages: {', '.join(stages)}"
     )
-    for stage in stages:
+    i = -1
+    while (i := i + 1) < len(stages):
+        stage = stages[i]
         if not enabled(p, stage):
             continue
+        # what a stopped or failed features/train stage leaves in place (the model from before comes
+        # back) still has the recordings record of before
+        # (only a train stage: a stopped features stage leaves no features of before, its folder is
+        # emptied or overwritten as it goes)
+        kept = {
+            k: v
+            for k, v in (p.state().get(stage) or {}).items()
+            if k == "split" and stage in TRAINED_ON
+        }
         p.set_state(
             **{
                 stage: {
@@ -166,6 +276,7 @@ def run(
                     "started": time.time(),
                     "pid": os.getpid(),
                     "ticks": sysstat.start_ticks(os.getpid()),
+                    **kept,
                 }
             }
         )
@@ -174,15 +285,26 @@ def run(
         try:
             info = _run_stage(p, stage, hw, say)
         except Exception as e:
-            p.set_state(**{stage: {"status": "failed", "error": str(e), "time": time.time() - t0}})
+            p.set_state(
+                **{stage: {"status": "failed", "error": str(e), "time": time.time() - t0, **kept}}
+            )
             say(f"{stage} failed: {e}")
             logging.getLogger(__name__).debug(traceback.format_exc())
             with open(logf, "a") as f:
                 f.write(traceback.format_exc())
             raise
-        p.set_state(**{stage: {"status": "done", "time": time.time() - t0, "info": info or {}}})
+        done = {"status": "done", "time": time.time() - t0, "info": info or {}}
+        if stage == "real":  # the device clips in use real/ was prepared from
+            done["devices"] = rounds.split_fingerprint(p)
+        elif stage in FEATURES:  # the prepared recordings they were built from
+            done["split"] = held_fingerprint(p)
+        elif stage in TRAINED_ON:  # the split of the features the model learned from
+            done["split"] = (p.state().get(TRAINED_ON[stage]) or {}).get("split")
+        p.set_state(**{stage: done})
         eta.record(p, stage, time.time() - t0, info)
         say(f"{stage} done in {(time.time() - t0) / 60:.1f} min {info or ''}")
+        if stage == prep_end:  # the recordings as they are now: redo what was built from others
+            stages = stages[: i + 1] + _redo_stale(p, stages[i + 1 :], say)
     if "export" in stages and (rid := runs.snapshot(p)):
         models.attach_run(p, rid)
         say(f"run kept as {rid} (compare it with earlier runs on the Compare page)")
@@ -208,6 +330,8 @@ def _run_stage(p: Project, stage: str, hw: hardware.Hardware, say) -> dict | Non
     if stage == "check-clips":
         return clipcheck.run(p, hw.tts_devices(), log=say)
     if stage == "real":
+        if rounds.refresh_takes(p):  # device clips in use follow their takes as they are now
+            say("device clips near device takes follow the takes as they are now (train or test)")
         real = RealData(p)
         return real.prepare() if real else {"skipped": "no real recordings"}
     if stage == "commonvoice":
@@ -266,5 +390,10 @@ def _run_stage(p: Project, stage: str, hw: hardware.Hardware, say) -> dict | Non
                     say(f"verdict ({kind}) skipped: {e}")
         return {"results": "results/*.json"} if out else None
     if stage == "export":
-        return {"files": [str(f) for f in export.export(p)]}
+        try:
+            files = export.export(p)
+        except ValueError as e:  # an older combined model too big for devices: the kept candidate
+            say(f"warning: {e}; exported the kept candidate instead")
+            files = export.export(p, combined=False)
+        return {"files": [str(f) for f in files]}
     raise ValueError(f"unknown stage {stage}")

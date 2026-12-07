@@ -7,11 +7,23 @@ most tuning. Each candidate is kept in mww/candidates/s<N>/ with its seed, its o
 held-out scores; mww/candidates/pick.json says which one was chosen and why, and that one becomes the
 project's model (mww/trained/).
 
-The pick, at the project's cutoff: only candidates that catch at least MIN_CAUGHT_SHARE (70%) as many
-held-out positives as the best one compete (a seed that barely fires has few false triggers but is no
-model); among them the fewest false triggers on held-out real negatives decides first (a quarter more, at
-least one, still counts as tied), then the most held-out positives caught, then fewer false triggers, then
-microWakeWord's validation score. Without held-out recordings it falls back to the validation score alone.
+The pick, at matched false triggers: for each of a few false-trigger budgets (BUDGET_SHARES: 0.4%, 1%, 2%
+and 4% of the held-out real negatives), each candidate's held-out positives caught at its own cutoff for
+that budget; the most caught on average wins, then the most caught at the project's cutoff, fewer false
+triggers there, and microWakeWord's validation score. Seeds of one recipe differ in how high they score
+overall, so at one fixed cutoff the quietest seed always has the fewest false triggers; in one house's
+seven 8-seed rounds the old rule (fewest false triggers at the cutoff, among seeds catching 70% of the
+best one's positives) kept seeds that caught 56 of 97 test calls at 10 false wakes on average, the
+median seed 64, and this one 69 (scored with the devices' front end, microwakeword.frontend: the pick
+scores with it, so a project for zserge devices should say so). Without held-out recordings it falls back
+to the validation score alone. A pick.json from before 0.4.14 has no curves: rescoring one uses the old
+rule (MIN_CAUGHT_SHARE).
+
+Device takes: when the pick half holds at least MIN_TAKES takes from a held-out device take run (a run
+recorded on purpose keeps every call, so its misses count), "caught" for the floor and for the choice is
+counted on those takes alone, and the other held-out positives only break ties. Device clips saved when
+a model fired are only the calls the old model caught, so they say little about a new model's misses
+(v6: the pick on 61 such calls kept s1, while s6 caught far more on a full test).
 
 The pick sees only the "pick" half of the held-out recordings (evaluate.split); the test stage reports the
 kept model on the other half, so its numbers aren't flattered by the choice. pick.json records every
@@ -47,10 +59,13 @@ from pathlib import Path
 
 import numpy as np
 
-from . import evaluate, mww
+from . import evaluate, mww, takes
 from .project import Project
 from .real import RealData
 
+KEEP_RECORD = (
+    "recipe.json"  # a candidate's record of its features (license note, recordings): kept too
+)
 KEEP_CANDIDATE = {  # a few hundred KB per candidate: enough to average or rescore it later
     "best_weights.weights.h5",
     "last_weights.weights.h5",
@@ -64,6 +79,12 @@ MIN_CAUGHT_SHARE = 0.7
 EARLY_MS = 0.0
 TIMING_CLIPS = 150
 MIN_FIRES = 10  # a median from fewer fires says little: no timing then
+# held-out device takes in what the pick sees needed before it counts calls caught on them alone
+MIN_TAKES = 8
+# the pick's false-trigger budgets, as shares of the held-out negatives it sees: each candidate is
+# judged on the positives it catches at its own cutoff for each budget (its curve), not at one fixed
+# cutoff, where the quietest seed always has the fewest false triggers
+BUDGET_SHARES = (0.004, 0.01, 0.02, 0.04)
 _BEST = re.compile(r"^best: step (\d+), (\S+) = ([\d.]+)", re.MULTILINE)
 
 
@@ -97,14 +118,23 @@ def early(c: dict) -> bool:
     return c.get("fires_ms") is not None and c["fires_ms"] < EARLY_MS
 
 
+def _on_takes(c: dict) -> bool:
+    return (c.get("takes") or {}).get("positives", 0) >= MIN_TAKES
+
+
 def choose(cands: list[dict], on: str = "") -> tuple[dict, str]:
     """The candidate to keep and a one-line reason. on: which held-out clips the numbers are from.
-    Candidates that fire before the wake word ends are passed over while any other is left."""
+    Candidates that fire before the wake word ends are passed over while any other is left. With
+    enough held-out device takes (every candidate's "takes"), calls caught are counted on them."""
     ok = [c for c in cands if not c.get("failed")]
     if not ok:
         raise RuntimeError("every microWakeWord candidate failed to train")
     val = lambda c: c.get("validation") or 0.0
+    if all("curve" in c for c in ok):
+        return _choose_on_curve(ok, on, val)
     if all("false" in c for c in ok):
+        if all(_on_takes(c) for c in ok):
+            return _choose_on_takes(ok, on, val)
         floor = MIN_CAUGHT_SHARE * max(c["caught"] for c in ok)  # measured on every candidate
         able = [c for c in ok if c["caught"] >= floor]  # never empty: the best one is in it
         timely = [c for c in able if not early(c)]
@@ -140,6 +170,96 @@ def choose(cands: list[dict], on: str = "") -> tuple[dict, str]:
     return best, f"s{best['n']}: best validation score ({val(best):.4f}; no held-out recordings)"
 
 
+def strength(cands: list[dict]):
+    """A sort key, strongest first, on the same terms choose() uses: one that fires before the wake word
+    ends after every one that doesn't, then the matched-false-trigger curve
+    (device takes caught when every candidate has enough), else positives caught at the cutoff, fewer
+    false triggers, then the validation score. For ranking the runners-up (the combined model)."""
+    val = lambda c: c.get("validation") or 0.0
+    if cands and all("curve" in c for c in cands):
+        on_takes = all(_on_takes(c) for c in cands)
+        key = "takes" if on_takes else "caught"
+        mean = lambda c: sum(c["curve"][key]) / max(1, len(c["curve"][key]))
+        tk = lambda c: c["takes"]["caught"] if on_takes else c.get("caught", 0)
+        return lambda c: (early(c), -round(mean(c), 6), -tk(c), c.get("false", 0), -val(c))
+    return lambda c: (early(c), -(c.get("caught") or 0), c.get("false") or 0, -val(c))
+
+
+def _choose_on_curve(ok: list[dict], on: str, val) -> tuple[dict, str]:
+    """choose() on each candidate's curve (scored): the most positives caught on average over the
+    false-trigger budgets, each at the candidate's own cutoff for that budget (device takes caught
+    instead, when every candidate has enough of them); then positives caught at the project's cutoff,
+    fewer false triggers there, and the validation score break ties."""
+    on_takes = all(_on_takes(c) for c in ok)
+    key = "takes" if on_takes else "caught"
+    mean = lambda c: sum(c["curve"][key]) / len(c["curve"][key])
+    timely = [c for c in ok if not early(c)]
+    skipped = len(ok) - len(timely) if timely else 0
+    able = timely or ok
+    tk = lambda c: c["takes"]["caught"] if on_takes else c["caught"]
+    best = max(able, key=lambda c: (round(mean(c), 6), tk(c), -c["false"], val(c)))
+    cv = best["curve"]
+    what = (
+        f"{best['takes']['positives']} held-out device takes" if on_takes
+        else f"{best['positives']} held-out positives"
+    )  # fmt: skip
+    return best, (
+        f"s{best['n']}: most caught at matched false triggers, {mean(best):.1f} of {what} on average"
+        f" at {'/'.join(str(b) for b in cv['budgets'])} false triggers of {best['negatives']}"
+        " (each candidate at its own cutoff for each)"
+        + (f" on the {on}" if on else "")
+        + f"; at {best['cutoff']:.2f}: {best['caught']}/{best['positives']} caught, "
+        f"{best['false']} false"
+        + (f"; {skipped} that fire before the wake word ends passed over" if skipped else "")
+    )
+
+
+def curve(pos: list[float], neg: list[float], take_pos: list[float] | None = None) -> dict:
+    """Positives caught (and device takes caught) at each BUDGET_SHARES false-trigger budget: at the
+    lowest cutoff that lets no more than that many held-out negatives through."""
+    ns = sorted(neg, reverse=True)
+    budgets = sorted({max(0, round(s * len(ns))) for s in BUDGET_SHARES})
+    # a clip fires at score >= cutoff: a cutoff just above the (b+1)th highest negative lets b through
+    edge = [ns[b] if b < len(ns) else float("-inf") for b in budgets]
+    out = {"budgets": budgets, "caught": [sum(v > e for v in pos) for e in edge]}
+    if take_pos is not None:
+        out["takes"] = [sum(v > e for v in take_pos) for e in edge]
+    return out
+
+
+def _choose_on_takes(ok: list[dict], on: str, val) -> tuple[dict, str]:
+    """choose() with calls caught counted on held-out device takes: the floor and the choice among
+    the fewest false triggers go by takes caught; other held-out positives caught, then fewer false
+    triggers, then the validation score break ties."""
+    tk = lambda c: c["takes"]["caught"]
+    top = max(tk(c) for c in ok)
+    able = [c for c in ok if tk(c) >= MIN_CAUGHT_SHARE * top]  # never empty: the best one is in it
+    timely = [c for c in able if not early(c)]
+    skipped = len(able) - len(timely) if timely else 0
+    able = timely or able
+    fmin = min(c["false"] for c in able)
+    slack = max(1, round(0.25 * fmin))
+    tied = [c for c in able if c["false"] <= fmin + slack]
+    best = max(tied, key=lambda c: (tk(c), c["caught"], -c["false"], val(c)))
+    out = len(ok) - len(able) - skipped
+    t = best["takes"]
+    return best, (
+        f"s{best['n']}: {t['caught']}/{t['positives']} held-out device takes caught"
+        f" ({best['caught']}/{best['positives']} of all held-out positives),"
+        f" {best['false']}/{best['negatives']} false triggers at {best['cutoff']:.2f}"
+        + (f" on the {on}" if on else "")
+        + f" (the fewest was {fmin}; candidates within {slack} of it compete on device takes caught"
+        + (
+            f"; {out} that caught under {round(100 * MIN_CAUGHT_SHARE)}% of the best one's"
+            f" {top} takes left out"
+            if out
+            else ""
+        )
+        + (f"; {skipped} that fire before the wake word ends passed over" if skipped else "")
+        + ")"
+    )
+
+
 def progress_path(p: Project) -> Path:
     return p.path("logs", "mww-candidates.json")
 
@@ -168,6 +288,9 @@ def train(p: Project, log_file: Path, device: str | list[str], log=print) -> dic
         except BaseException:  # failed or stopped: the model from before is the model again
             restore_model(p)
             raise
+        # the round's candidates and combined model came before this model: kept aside as *.previous
+        # (else export and test would take an older combined model for this one)
+        keep_previous(p, log)
         return None
     out = p.path("mww", "candidates")
     keep_previous(p, log)
@@ -181,6 +304,7 @@ def train(p: Project, log_file: Path, device: str | list[str], log=print) -> dic
     else:  # no model in it (restore_model left nothing better): never put it over the previous one
         shutil.rmtree(trained, ignore_errors=True)
     held = bool(RealData(p)) and any(p.path("real_neg", "test").glob("*.wav"))
+    take_names = takes.heldout_names(p) if held else set()
     cutoff = p.microwakeword.cutoff
     slots = min(len(devices), n)
     seeds = {i: random.SystemRandom().randrange(2**31) for i in range(1, n + 1)}
@@ -273,12 +397,17 @@ def train(p: Project, log_file: Path, device: str | list[str], log=print) -> dic
                 if split_note is None:
                     halves, split_note = evaluate.split(r["pos"], r["neg"])
                     log(f"mww: candidates {split_note}")
-                c.update(scored(r, cutoff, halves))
+                c.update(scored(r, cutoff, halves, take_names))
             log(
                 f"mww candidate {i}: validation {c['validation']}"
                 + (
                     f", held-out{' (pick half)' if halves else ''} {c['caught']}/{c['positives']}"
                     f" caught, {c['false']} false"
+                    + (
+                        f", device takes {c['takes']['caught']}/{c['takes']['positives']}"
+                        if "takes" in c
+                        else ""
+                    )
                     if held
                     else ""
                 )
@@ -320,7 +449,15 @@ def train(p: Project, log_file: Path, device: str | list[str], log=print) -> dic
         shutil.rmtree(part, ignore_errors=True)
         _abandon(p, trained)
         raise
-    pick = {"picked": best["n"], "why": why, "candidates": cands}
+    # the front end the candidates were scored and timed on: the export tags the model with it
+    recs = (p.state().get("mww-features") or {}).get("split")  # the recordings the features hold
+    pick = {
+        "picked": best["n"],
+        "why": why,
+        "candidates": cands,
+        "frontend": p.microwakeword.frontend,
+        "recordings": recs,
+    }
     if held:
         pick.update(split=halves, split_note=split_note)
     (out / "pick.json").write_text(json.dumps(pick, indent=1))
@@ -348,18 +485,37 @@ def _abandon(p: Project, trained: Path) -> None:
     restore_model(p)
 
 
-def scored(r: dict, cutoff: float, halves: dict | None) -> dict:
+def _takes_at(r: dict, names: set[str], cutoff: float) -> dict:
+    pos = [v for n, v in r["pos"].items() if n in names]
+    return {"positives": len(pos), "caught": sum(v >= cutoff for v in pos)}
+
+
+def scored(r: dict, cutoff: float, halves: dict | None, take_names: set[str] | None = None) -> dict:
     """A candidate's held-out numbers at the cutoff: caught/false/positives/negatives on what the pick
-    may see (the pick half, or everything without a split), plus "report" (the other half) and "full"."""
+    may see (the pick half, or everything without a split), plus "report" (the other half) and "full".
+    take_names (takes.heldout_names): "takes" (positives, caught) on those of them in each part as well."""
     full = evaluate.at(r, cutoff)
+    if take_names:
+        full["takes"] = _takes_at(r, take_names, cutoff)
+
+    def cv(part: dict) -> dict:
+        t = [v for n, v in part["pos"].items() if n in take_names] if take_names else None
+        return curve(list(part["pos"].values()), list(part["neg"].values()), t)
+
     if not halves:
-        return {"cutoff": cutoff, **full}
-    return {
+        return {"cutoff": cutoff, **full, "curve": cv(r)}
+    pick, report = evaluate.half(r, "pick"), evaluate.half(r, "report")
+    out = {
         "cutoff": cutoff,
-        **evaluate.at(evaluate.half(r, "pick"), cutoff),
-        "report": evaluate.at(evaluate.half(r, "report"), cutoff),
+        **evaluate.at(pick, cutoff),
+        "curve": cv(pick),
+        "report": evaluate.at(report, cutoff),
         "full": full,
     }
+    if take_names:
+        out["takes"] = _takes_at(pick, take_names, cutoff)
+        out["report"]["takes"] = _takes_at(report, take_names, cutoff)
+    return out
 
 
 def _drop(path: Path) -> None:
@@ -401,7 +557,7 @@ def keep_previous(p: Project, log=print) -> None:
         for d in prev.glob("s*"):
             if d.is_dir() and not d.is_symlink():
                 for x in d.iterdir():
-                    if x.name not in KEEP_CANDIDATE:
+                    if x.name not in KEEP_CANDIDATE and x.name != KEEP_RECORD:
                         _drop(x)
         moved.append("candidates")
         if os.path.lexists(combined) and of_previous:

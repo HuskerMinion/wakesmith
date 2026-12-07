@@ -57,6 +57,25 @@ def test_combined_matches_mean_of_candidates():
     assert i["dtype"] == np.int8 and list(i["shape"]) == [1, 3, 40]
     assert o["dtype"] == np.uint8
 
+    # only the ops a single candidate has (device runtimes may lack ADD and MUL), and every
+    # FULLY_CONNECTED with a bias tensor (some runtimes always read one)
+    def op_list(
+        path,
+    ):  # the file's own ops, without the CPU delegate TFLite would put in their place
+        plain = tf.lite.experimental.OpResolverType.BUILTIN_WITHOUT_DEFAULT_DELEGATES
+        return tf.lite.Interpreter(
+            model_path=str(path), experimental_op_resolver_type=plain
+        )._get_ops_details()
+
+    allowed = {d["op_name"] for d in op_list(cands[0]["weights"].parent / ensemble.TFLITE)}
+    ops = op_list(model)
+    assert {d["op_name"] for d in ops} <= allowed, {d["op_name"] for d in ops} - allowed
+    assert all(
+        len(d["inputs"]) > 2 and d["inputs"][2] >= 0
+        for d in ops
+        if d["op_name"] == "FULLY_CONNECTED"
+    )
+
     rng = np.random.default_rng(0)
     raw = rng.integers(-128, 128, size=(20, 1, 3, 40)).astype(np.int8)
     scale, zero = i["quantization"]

@@ -32,8 +32,15 @@ from pathlib import Path
 from . import assets
 
 AUDIO_MAX_BYTES = 2_000_000  # about 4 s of 16 kHz 16-bit mono is ~128 KB
-BODY_MAX_BYTES = AUDIO_MAX_BYTES + 64_000  # the meta part and multipart framing on top
-KINDS = ("wake", "nearmiss", "mistake", "noise", "take")  # take: recorded as the phrase (takes.py)
+AMBIENT = "ambient"  # room audio recorded on purpose, up to 10 min a file: stored, never imported
+AMBIENT_MAX_BYTES = 24_000_000  # 10 min of 16 kHz 16-bit mono is 19.2 MB
+AMBIENT_MAX_TOTAL = (
+    2_000_000_000  # room audio kept per device (about 17 h): a full one refuses more
+)
+BODY_MAX_BYTES = AMBIENT_MAX_BYTES + 64_000  # the meta part and multipart framing on top
+# take: recorded as the phrase (takes.py); gated: reached the cutoff while the device's speech gate
+# held it back
+KINDS = ("wake", "nearmiss", "mistake", "noise", "gated", "take", AMBIENT)
 RATE, CHANNELS, WIDTH = 16000, 1, 2
 KEY = "device_upload"
 
@@ -279,6 +286,8 @@ def check_meta(raw: bytes) -> dict:
         raise BadUpload("meta: must be a JSON object")
     if meta.get("kind") == "take" and "model" not in meta:  # a take names its word as "word"
         need = ("name", "device", "kind", "at", "word")
+    elif meta.get("kind") == AMBIENT:  # room audio: no word, model or score
+        need = ("name", "device", "kind", "at")
     else:
         need = ("name", "device", "kind", "at", "model")
     for k in need:
@@ -362,9 +371,10 @@ def store(audio: bytes, meta_raw: bytes) -> dict:
     clip of that name (of any kind: the import knows a clip by device and name). The sidecar goes in
     before the WAV, so an import never sees a WAV without one, and neither ever replaces a file that
     is there: a second upload changes nothing."""
-    if len(audio) > AUDIO_MAX_BYTES:
-        raise TooLarge(f"audio: {len(audio)} bytes, the limit is {AUDIO_MAX_BYTES}")
     meta = check_meta(meta_raw)
+    limit = AMBIENT_MAX_BYTES if meta["kind"] == AMBIENT else AUDIO_MAX_BYTES
+    if len(audio) > limit:
+        raise TooLarge(f"audio: {len(audio)} bytes, the limit for {meta['kind']} is {limit}")
     check_wav(audio)
     device, name = file_name(meta["device"]), file_name(_stem(meta["name"])) + ".wav"
     root = folder()
@@ -373,6 +383,17 @@ def store(audio: bytes, meta_raw: bytes) -> dict:
             if (root / device / kind / name).exists():
                 return {"ok": True, "stored": f"{device}/{kind}/{name}", "duplicate": True}
         dst = root / device / meta["kind"] / name
+        if meta["kind"] == AMBIENT:
+            held = (
+                sum(f.stat().st_size for f in dst.parent.glob("*.wav"))
+                if dst.parent.is_dir()
+                else 0
+            )
+            if held + len(audio) > AMBIENT_MAX_TOTAL:
+                raise TooLarge(
+                    f"room audio from {device}: {held} bytes kept already, the limit is "
+                    f"{AMBIENT_MAX_TOTAL}; remove some from {dst.parent} first"
+                )
         dst.parent.mkdir(parents=True, exist_ok=True)
         tmps: list[Path] = []
         try:

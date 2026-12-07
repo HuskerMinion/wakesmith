@@ -25,6 +25,7 @@ import csv
 import fcntl
 import functools
 import json
+import os
 import re
 import shutil
 import threading
@@ -35,11 +36,16 @@ from pathlib import Path
 
 import soundfile as sf
 
+from . import project as projects
 from . import takes
 from .project import Project
 from .real import SR, copy_as_16k_mono, read_16k_mono
 
 LABELS = ("wake", "not_wake", "skip")
+# what a device saved the clip as (inbox.KINDS without "take", which goes to recordings, and
+# "ambient", which is never imported)
+KINDS = ("wake", "nearmiss", "mistake", "noise", "gated")
+AMBIENT = "ambient"  # room audio a device recorded on purpose (inbox.AMBIENT): never imported
 MIN_TRIM_S = 0.3  # the shortest part of a clip a trim may keep
 
 
@@ -125,16 +131,124 @@ def deleted(p: Project) -> set[str]:
         return set()
 
 
+def _deleted_log_path(p: Project) -> Path:
+    return p.path("devices", "deleted_log.json")
+
+
+def deleted_log(p: Project) -> list[dict]:
+    """The clips a person deleted, newest first: {"id", "file" (the original's path, "" when not
+    known), "kind", "at" (the clip's time), "deleted" (when), "removed" (the original went too),
+    "kept" (why it stayed, when removal was asked for)}. Clips deleted before 0.4.14 aren't in it."""
+    f = _deleted_log_path(p)
+    try:
+        rows = json.loads(f.read_text()) if f.exists() else []
+    except (json.JSONDecodeError, OSError):
+        return []
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+
+def removable_folder(p: Project) -> Path | None:
+    """The folder whose originals a delete may remove: the Device upload inbox (wakesmith wrote those
+    files), and only when it is this word's sync folder. Any other folder is only read."""
+    if not p.devices.source:
+        return None
+    from . import inbox
+
+    try:
+        up = inbox.folder().resolve()
+        return up if Path(p.devices.source).expanduser().resolve() == up else None
+    except OSError:
+        return None
+
+
+def _wanted_elsewhere(p: Project, c: dict, root: Path) -> str:
+    """The name of another wake word that syncs from `root` (or a folder in or above it holding the clip),
+    would take clip c and hasn't brought it in yet ("" for none): removing the original would lose it
+    there."""
+    me = p.dir.resolve()
+    for pf in projects.project_files():
+        try:
+            q = projects.load(pf.parent)
+        except (OSError, ValueError, TypeError):
+            continue
+        if q.dir.resolve() == me or not q.devices.source:
+            continue
+        try:  # a word syncing from the inbox, a folder inside it or one above it (as arrival.takers)
+            src = Path(q.devices.source).expanduser().resolve()
+            orig = Path(c["file"]).resolve() if c.get("file") else None
+            if not (
+                orig.is_relative_to(src)
+                if orig
+                else (root.is_relative_to(src) or src.is_relative_to(root))
+            ):
+                continue
+        except OSError:
+            continue
+        if q.devices.model_prefix and not str(c.get("model", "")).startswith(
+            q.devices.model_prefix
+        ):
+            continue
+        if q.devices.since and str(c.get("at", "")) < q.devices.since:
+            continue
+        if c["id"] not in {x["id"] for x in load(q)} | deleted(q):
+            return q.label or q.name
+    return ""
+
+
+def _remove_original(p: Project, c: dict, root: Path | None) -> tuple[bool, str]:
+    """Remove a deleted clip's original (wav + json) from the Device upload inbox; (removed, why
+    not)."""
+    if root is None:
+        return False, "the sync folder isn't the Device upload folder"
+    src = c.get("file") or ""
+    if not src:
+        return False, "where the original is isn't known"
+    try:
+        wav = Path(src).resolve()
+    except OSError:
+        return False, "the original can't be read"
+    if (
+        root not in wav.parents
+        or wav.suffix.lower() != ".wav"
+        or wav.name != c["id"].split("/")[-1]
+    ):
+        return False, "the original isn't in the Device upload folder"
+    if not wav.is_file():
+        return True, ""  # gone already
+    other = _wanted_elsewhere(p, c, root)
+    if other:
+        return False, f"{other} hasn't brought it in yet"
+    wav.with_suffix(".json").unlink(missing_ok=True)
+    wav.unlink(missing_ok=True)
+    return True, ""
+
+
 @_serial
-def delete(p: Project, ids: list[str]) -> int:
+def delete(p: Project, ids: list[str], remove_originals: bool | None = None) -> int:
     """Delete clips: the copy here and the index entry go, and the id is remembered so the next import
-    or sync skips the clip (the source folder is only read, so it is still there). It also leaves
-    devices/pos and devices/neg, so training never meets a clip that is gone. Returns how many."""
+    or sync skips the clip. It also leaves devices/pos and devices/neg, so training never meets a clip
+    that is gone. The original stays where the device put it, unless `remove_originals` (default: the
+    word's devices.remove_originals) and it is in the Device upload folder (removable_folder) and no
+    other wake word syncing from there still needs it. Returns how many; deleted_log() has the rest."""
+    return delete_clips(p, ids, remove_originals)["deleted"]
+
+
+@_serial
+def delete_clips(p: Project, ids: list[str], remove_originals: bool | None = None) -> dict:
+    """delete(), returning {"deleted", "removed" (originals removed), "kept" (originals asked to go
+    that stayed)}."""
     want = set(ids)
+    if remove_originals is None:
+        remove_originals = p.devices.remove_originals
+    root = removable_folder(p) if remove_originals else None
     clips = load(p)
     gone = [c for c in clips if c["id"] in want]
+    for c in gone:  # every id checked first: a bad one deletes nothing
+        if not (_addressable(c["id"]) or _legacy(c["id"])):
+            raise ValueError(f"bad clip id: {c['id']}")
     for c in gone:
-        file(p, c["id"]).unlink(missing_ok=True)
+        if _addressable(c["id"]):  # a legacy id ("/x.wav") has no file to reach
+            file(p, c["id"]).unlink(missing_ok=True)
     f = _deleted_path(p)
     f.parent.mkdir(parents=True, exist_ok=True)
     tmp = f.with_suffix(".part")
@@ -143,7 +257,35 @@ def delete(p: Project, ids: list[str]) -> int:
     _save(p, [c for c in clips if c["id"] not in want])
     for c in gone:
         _drop_used(p, c["id"])
-    return len(gone)
+    when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    rows, removed, kept = [], 0, 0
+    for c in gone:
+        row = {
+            "id": c["id"],
+            "file": c.get("file") or "",
+            "kind": c.get("kind") or "",
+            "at": c.get("at") or "",
+            "deleted": when,
+            "removed": False,
+        }
+        if remove_originals:
+            try:
+                ok, why = _remove_original(p, c, root)
+            except OSError as e:  # the clip is deleted here all the same
+                ok, why = False, f"couldn't remove it ({e.strerror or e})"
+            row["removed"] = ok
+            if why:
+                row["kept"] = why
+            removed += ok
+            kept += not ok
+        rows.append(row)
+    if rows:
+        lf = _deleted_log_path(p)
+        old = [r for r in deleted_log(p) if r.get("id") not in want]
+        tmp = lf.with_suffix(".part")
+        tmp.write_text(json.dumps(rows + old, indent=1))
+        tmp.replace(lf)
+    return {"deleted": len(gone), "removed": removed, "kept": kept}
 
 
 def _inside(cid: str) -> bool:
@@ -223,6 +365,15 @@ def _meta(wav: Path) -> dict:
     return {}
 
 
+def _kind(meta: dict, rel: Path) -> str:
+    """What the device saved the clip as: the sidecar's "kind", else the <device>/<kind>/ folder it
+    is in; "" when neither says."""
+    k = str(meta.get("kind") or "")
+    if k in KINDS:
+        return k
+    return next((d for d in reversed(rel.parts[:-1]) if d in KINDS), "")
+
+
 @_serial
 def import_folder(
     p: Project,
@@ -245,12 +396,15 @@ def import_folder(
     if not root.is_dir():
         raise ValueError(f"not a folder: {root}")
     clips = load(p)
-    known = {c["id"] for c in clips} | deleted(p)
+    by_id = {c["id"]: c for c in clips}
+    known = set(by_id) | deleted(p)
     took = takes.done(p)
     new, skipped, new_takes = [], 0, []
     for wav in sorted(root.rglob("*.wav")):
         rel = wav.relative_to(root)
         meta = _meta(wav)
+        if meta.get("kind") == AMBIENT or AMBIENT in rel.parts[:-1]:  # minutes of room audio
+            continue  # never a clip, and not "skipped" either (it has no model)
         if model_prefix and not takes.word(meta).startswith(model_prefix):
             skipped += 1
             continue
@@ -270,6 +424,10 @@ def import_folder(
                 new_takes.append((takes.take_time(wav, meta), cid, device, wav, meta))
             continue
         if cid in known or old_id in known:  # in already, perhaps under its old id
+            c = by_id.get(cid) or by_id.get(old_id)
+            if c is not None and ("kind" not in c or not c.get("file")):
+                c.setdefault("kind", _kind(meta, rel))
+                c["file"] = c.get("file") or str(wav.resolve())
             continue
         at = meta.get("at") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(wav.stat().st_mtime))
         if since and str(at) < since:
@@ -299,6 +457,8 @@ def import_folder(
                 "at": at,
                 "model": meta.get("model", ""),
                 "score": meta.get("score"),
+                "kind": _kind(meta, wav.relative_to(root)),
+                "file": str(wav.resolve()),
                 "text": None,
                 "suggestion": None,
                 "label": None,
@@ -322,7 +482,22 @@ def import_folder(
     }
 
 
+def _addressable(cid: str) -> bool:
+    """A clip id file() takes: <device>/<name>.wav (an older wakesmith made "/x.wav" from an empty
+    device name; those clips stay listed and can be deleted, but have no file to reach)."""
+    return _inside(cid) and cid.endswith(".wav")
+
+
+def _legacy(cid: str) -> bool:
+    """An id an older wakesmith made from an empty device name: "/<name>.wav", no file to reach."""
+    name = cid[1:]
+    return cid.startswith("/") and name.endswith(".wav") and len(name) > 4 and "/" not in name
+
+
 def file(p: Project, cid: str) -> Path:
+    """The clip's wav in the inbox: ids are <device>/<name>.wav (one folder level, no "..")."""
+    if not _addressable(cid):
+        raise ValueError("bad clip id")
     device, name = cid.split("/", 1)
     f = (_inbox(p) / device / name).resolve()
     if _inbox(p).resolve() not in f.parents:
@@ -415,7 +590,11 @@ def transcribe(
 ) -> dict:
     """Whisper on the clips not transcribed yet (only those in `ids`, when given)."""
     clips = load(p)
-    todo = [c for c in clips if c["text"] is None and (ids is None or c["id"] in ids)]
+    todo = [
+        c
+        for c in clips
+        if c["text"] is None and (ids is None or c["id"] in ids) and _addressable(c["id"])
+    ]
     if not todo:
         return {"transcribed": 0}
     w = whisper or _Whisper(device, language=p.language)
@@ -456,6 +635,46 @@ def label(p: Project, labels: dict[str, str | None]) -> int:
                 raise ValueError(f"label must be one of {LABELS}")
             c["label"] = v
             n += 1
+    _save(p, clips)
+    return n
+
+
+SPEAKER_MAX = 40  # characters kept of a speaker's name
+
+
+def speaker_order(p: Project) -> list[str]:
+    """Clip ids to mark first in "Who's speaking", from devices/speaker_order.txt: one id per line, or a
+    tab-separated table whose first column is the id (a header line starting "id" and lines starting
+    "#" are skipped). A tool that tells voices apart can write it to get its most useful clips marked
+    first; only the order is used, nothing else in the file is shown."""
+    f = p.path("devices", "speaker_order.txt")
+    try:
+        lines = f.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return []
+    ids = [s.split("\t", 1)[0].strip() for s in lines]
+    return list(dict.fromkeys(i for i in ids if i and not i.startswith("#") and i != "id"))
+
+
+@_serial
+def set_speakers(p: Project, speakers: dict[str, str | None]) -> int:
+    """Who is speaking in each clip, by clip id: a name (or "someone else", "can't tell"), or None or ""
+    to clear. Kept in the clip's index entry as "speaker" for tools that tell voices apart; training
+    doesn't use it. Unknown ids are ignored. Returns how many clips changed."""
+    clips = load(p)
+    n = 0
+    for c in clips:
+        if c["id"] not in speakers:
+            continue
+        v = speakers[c["id"]]
+        if v is not None and not isinstance(v, str):
+            raise ValueError("speaker must be a name or null")
+        v = " ".join((v or "").split())[:SPEAKER_MAX]
+        if v:
+            c["speaker"] = v
+        else:
+            c.pop("speaker", None)
+        n += 1
     _save(p, clips)
     return n
 
@@ -518,20 +737,144 @@ def summary(p: Project, holdout_from: str | None = None) -> dict:
             k: sum(c["label"] == k and c["id"] in gone for c in clips) for k in ("wake", "not_wake")
         }
     if holdout_from:
+        roles = takes.take_roles(p)  # as apply will hold them out
+        both = {
+            c["id"]
+            for c in clips
+            if c["label"] in ("wake", "not_wake")
+            and c["id"] not in gone
+            and takes.near_take(roles, c["device"], c["at"]) == takes.BOTH
+        }
+        if both:  # left out of both: by a training take and a test take
+            out["between"] = {
+                k: sum(c["label"] == k and c["id"] in both for c in clips)
+                for k in ("wake", "not_wake")
+            }
         out["heldout"] = {
             k: sum(
-                c["label"] == k and c["at"] >= holdout_from and c["id"] not in gone for c in clips
+                c["label"] == k
+                and takes.held_out_clip(roles, c["device"], c["at"], holdout_from)
+                and c["id"] not in gone
+                for c in clips
             )
             for k in ("wake", "not_wake")
         }
     return out
 
 
+def applied_holdout(p: Project) -> str | None:
+    """The holdout_from the device clips were last applied with (devices/round.json), or None."""
+    try:
+        h = json.loads(p.path("devices", "round.json").read_text()).get("holdout_from")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return h if isinstance(h, str) and h else None
+
+
+@_serial
+def refresh_takes(p: Project, dry_run: bool = False) -> bool:
+    """Re-check the device clips already in use (devices/pos and neg) against the device takes as they
+    are now, with the time they were applied with: a clip near a take follows it, one between a
+    training take and a test take is left out. No clip comes in that wasn't applied (Use the labeled
+    clips does that). True when anything changed (or, with dry_run, would)."""
+    holdout_from = applied_holdout(p)
+    if not holdout_from:
+        return False
+    roles = takes.take_roles(p)
+    changed, counts = False, {}
+    for sub in ("pos", "neg"):
+        d = p.path("devices", sub)
+        try:
+            with open(d / "labels.csv", newline="", encoding="utf-8-sig") as f:
+                reader = csv.DictReader(f)
+                rows = list(reader)
+                fields = list(reader.fieldnames or [])
+            old = {
+                x.strip()
+                for x in (d / "HELDOUT.txt").read_text(encoding="utf-8").splitlines()
+                if x.strip() and not x.startswith("#")
+            }
+        except (OSError, ValueError, csv.Error):
+            continue
+        # only rows apply could have written (one folder level, no "..", a time); others stay as they are
+        ok = lambda r: _inside(r.get("file") or "") and bool(r.get("at"))
+        dev = lambda r: r.get("device") or r["file"].split("/", 1)[0]
+        both = [r for r in rows if ok(r) and takes.near_take(roles, dev(r), r["at"]) == takes.BOTH]
+        keep = [r for r in rows if r not in both]
+        held = [
+            r["file"]
+            for r in keep
+            if (r.get("file") in old and not ok(r))
+            or (ok(r) and takes.held_out_clip(roles, dev(r), r["at"], holdout_from))
+        ]
+        if not both and set(held) == old:
+            continue
+        changed = True
+        if dry_run:
+            continue
+        tmp = d / "labels.csv.part"  # replaced whole: a reader never sees half of it
+        with open(tmp, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(keep)
+        os.replace(tmp, d / "labels.csv")
+        _write_heldout(d, holdout_from, held)
+        for r in both:  # its link or trimmed copy (checked by ok(): inside this folder)
+            (d / r["file"]).unlink(missing_ok=True)
+        counts[sub] = {
+            "train": len(keep) - len(held),
+            "heldout": len(held),
+            "between_takes": len(both),
+        }
+    if changed and not dry_run:  # the features built before this hold the old split (pipeline.run)
+        meta = p.path("devices", "round.json")
+        try:
+            info = json.loads(meta.read_text())
+        except (OSError, ValueError):
+            info = None
+        if not isinstance(info, dict):  # gone or not what apply wrote
+            info = {"holdout_from": holdout_from}
+        if not isinstance(info.get("stats"), dict):
+            info["stats"] = {}
+        info["stats"].update(counts)
+        tmp = meta.with_suffix(".part")
+        tmp.write_text(json.dumps(info))
+        os.replace(tmp, meta)
+    return changed
+
+
+def split_fingerprint(p: Project) -> str:
+    """A fingerprint of the device clips in use and which are held out (devices/pos and neg): the
+    the recordings (real) stage records it, so a later run can tell when it changed."""
+    import hashlib
+
+    h = hashlib.sha256()
+    for sub in ("pos", "neg"):
+        for name in ("labels.csv", "HELDOUT.txt"):
+            f = p.path("devices", sub, name)
+            h.update(f"{sub}/{name}\0".encode())
+            h.update(f.read_bytes() if f.is_file() else b"-")
+    return h.hexdigest()[:16]
+
+
+def _write_heldout(d: Path, holdout_from: str, held: list[str]) -> None:
+    tmp = d / "HELDOUT.txt.part"  # replaced whole
+    tmp.write_text(
+        f"# device clips at or after {holdout_from}, and any saved within a minute of a held-out"
+        f" device take (rounds.apply)\n" + "".join(f"{h}\n" for h in held),
+        encoding="utf-8",
+    )
+    os.replace(tmp, d / "HELDOUT.txt")
+
+
 @_serial
 def apply(p: Project, holdout_from: str) -> dict:
     """Write devices/pos and devices/neg (labels.csv, HELDOUT.txt) from the labeled clips. Clips at or
-    after `holdout_from` (an ISO time, e.g. "2026-10-23T18:00") are held out."""
+    after `holdout_from` (an ISO time, e.g. "2026-10-23T18:00") are held out, except that a clip saved
+    within a minute of a device take follows that take's train/test (takes.held_out_clip: it may be the
+    same call, which mustn't be trained on in one and tested in the other)."""
     clips = load(p)
+    roles = takes.take_roles(p)
     stats = {}
     for sub, want in (("pos", "wake"), ("neg", "not_wake")):
         d = p.path("devices", sub)
@@ -540,7 +883,7 @@ def apply(p: Project, holdout_from: str) -> dict:
         if not chosen:
             continue
         d.mkdir(parents=True)
-        rows, held, missing = [], [], 0
+        rows, held, missing, between = [], [], 0, 0
         for c in chosen:
             rel = c["id"]
             if not _inside(rel):  # an id an older wakesmith made from an empty device name
@@ -550,27 +893,29 @@ def apply(p: Project, holdout_from: str) -> dict:
             if not src.is_file():  # gone from the inbox (removed by hand): left out, not a crash
                 missing += 1
                 continue
+            if takes.near_take(roles, c["device"], c["at"]) == takes.BOTH:
+                between += 1  # by a training take and a test take: trained or tested, it may leak
+                continue
             (d / rel).parent.mkdir(parents=True, exist_ok=True)
             if c.get("trim"):  # a trimmed copy; the clip's own file stays whole
                 _write_trimmed(src, d / rel, c["trim"])
             else:
                 (d / rel).symlink_to(src)
             rows.append(c)
-            if c["at"] >= holdout_from:
+            # held out from the day chosen; a clip saved around a device take follows the take
+            if takes.held_out_clip(roles, c["device"], c["at"], holdout_from):
                 held.append(rel)
         with open(d / "labels.csv", "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             w.writerow(["file", "device", "at", "model", "score", "said"])
             for c in rows:
                 w.writerow([c["id"], c["device"], c["at"], c["model"], c["score"], c["text"] or ""])
-        (d / "HELDOUT.txt").write_text(
-            f"# device clips at or after {holdout_from} (rounds.apply)\n"
-            + "".join(f"{h}\n" for h in held),
-            encoding="utf-8",
-        )
+        _write_heldout(d, holdout_from, held)
         stats[sub] = {"train": len(rows) - len(held), "heldout": len(held)}
         if missing:
             stats[sub]["missing"] = missing
+        if between:
+            stats[sub]["between_takes"] = between
     meta = p.path("devices", "round.json")
     meta.write_text(
         json.dumps({"holdout_from": holdout_from, "applied": time.time(), "stats": stats})

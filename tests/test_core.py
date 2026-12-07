@@ -2781,6 +2781,7 @@ def test_clip_sync_since_limit_and_project_settings(proj, tmp_path):
         "since": "2026-10-24T18:00",
         "on_arrival": True,
         "takes": "alternate",
+        "remove_originals": False,
     }
     r = clipsync.sync(p, device="cpu", limit=2, whisper=_FakeWhisper(SAID))
     assert (r["new"], r["left"]) == (2, 1) and "1 more next time" in clipsync.describe(r)
@@ -2907,6 +2908,7 @@ def test_clip_sync_cli_and_api(proj, tmp_path, monkeypatch):
 
     monkeypatch.setenv("WAKESMITH_HOME", str(tmp_path / "data"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(jobs, "systemd_user_manager", lambda: True)  # the fake systemctl below
     monkeypatch.setattr(jobs, "kick", list)
     fake = _FakeSystemctl()
     monkeypatch.setattr(subprocess, "run", fake)  # no real systemctl anywhere below

@@ -21,6 +21,26 @@ from dataclasses import dataclass
 from pathlib import Path
 
 HF = "https://huggingface.co"
+# Hugging Face downloads come from a fixed commit of each repository, not its moving main branch: an
+# upstream replacement (piper-voices retrained thorsten-medium on 2026-11-09) would otherwise fail the
+# checksum for every new install. Moving to newer files means new commits and new checksums together.
+HF_REVISION = {
+    "datasets/google/fleurs": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+    "datasets/kahrendt/microwakeword": "0da95f94302ca2f4aae3b18fc6560fa6d2bba3d1",
+    "datasets/davidscripka/openwakeword_features": "985bf1b47e7f19c07741af82bfe32d5a9dc56096",
+    "rhasspy/piper-voices": "e7229f7d33a10e145e109b886d661984201ac3c4",
+    # whole-folder snapshots (no checksum of their own): the same files on every install
+    "datasets/FluidInference/musan": "3edcfdf89b56dbe6a395ff29f9c29489e03d1321",
+    "datasets/davidscripka/MIT_environmental_impulse_responses": "b824a1ef2821f112fda0b9cb26e4278c62b425bb",
+    "datasets/fsicoli/common_voice_17_0": "8262c16bf297c87a9cd88c51997c4758ed7a8ba2",
+}
+
+
+def hf_file(repo: str, path: str) -> str:
+    """Download URL of `path` in Hugging Face repository `repo` at its pinned commit."""
+    return f"{HF}/{repo}/resolve/{HF_REVISION[repo]}/{path}"
+
+
 PSG = "https://github.com/rhasspy/piper-sample-generator"
 PSG_COMMIT = "2971426"  # model configs (.pt.json) at this commit
 
@@ -163,7 +183,7 @@ ASSETS: dict[str, Asset] = {
         Asset(
             "fleurs-en-speech",
             "noise/fleurs_en",
-            url=f"{HF}/datasets/google/fleurs/resolve/main/data/en_us/audio/train.tar.gz",
+            url=hf_file("datasets/google/fleurs", "data/en_us/audio/train.tar.gz"),
             sha256="5f4491948c2bd29ac00f4b8afae2378f0a1dcdde4041b5cd284a80dff01fa9f5",
             size=1_380_572_241,
             untar=True,
@@ -186,7 +206,7 @@ ASSETS: dict[str, Asset] = {
             Asset(
                 f"mww-{n.replace('_', '-')}",
                 f"mww/negative_datasets/{n}",
-                url=f"{HF}/datasets/kahrendt/microwakeword/resolve/main/{n}.zip",
+                url=hf_file("datasets/kahrendt/microwakeword", f"{n}.zip"),
                 sha256=sha,
                 size=size,
                 unzip=True,
@@ -243,7 +263,10 @@ ASSETS: dict[str, Asset] = {
         Asset(
             "oww-acav-features",
             "oww/openwakeword_features_ACAV100M_2000_hrs_16bit.npy",
-            url=f"{HF}/datasets/davidscripka/openwakeword_features/resolve/main/openwakeword_features_ACAV100M_2000_hrs_16bit.npy",
+            url=hf_file(
+                "datasets/davidscripka/openwakeword_features",
+                "openwakeword_features_ACAV100M_2000_hrs_16bit.npy",
+            ),
             sha256="721a66d0682c65a1b5c1da0aa109409cede1d20e28b15235c344b000cbb7654f",
             size=17_280_000_128,
             license="CC BY-NC-SA 4.0",
@@ -254,7 +277,9 @@ ASSETS: dict[str, Asset] = {
         Asset(
             "oww-validation-features",
             "oww/validation_set_features.npy",
-            url=f"{HF}/datasets/davidscripka/openwakeword_features/resolve/main/validation_set_features.npy",
+            url=hf_file(
+                "datasets/davidscripka/openwakeword_features", "validation_set_features.npy"
+            ),
             sha256="a56a8a0f8e0efb91900acc6de4c0cdf4c564842e8475a7d49b36c039e17a690f",
             size=184_836_608,
             license="CC BY-NC-SA 4.0",
@@ -280,7 +305,7 @@ TTS_MODELS = {"libritts-high": "tts-libritts-high", "libritts-r-medium": "tts-li
 
 # German Piper voices (ONNX, one speaker each except thorsten_emotional's 8 styles; the 236-speaker
 # de_DE-mls-medium says nothing intelligible). voice: (onnx sha256, size, config sha256, license, profile)
-PIPER_VOICES = f"{HF}/rhasspy/piper-voices/resolve/main/de/de_DE"
+PIPER_VOICES = hf_file("rhasspy/piper-voices", "de/de_DE")
 _MAILABS = "M-AILABS Speech Dataset (terms not stated; treated as personal use only)"
 GERMAN_VOICES = {
     "thorsten-high": ("9df1c43c61149ef9b39e618e2b861fbe41e1fcea9390b2dac62e8761573ea4f1", 113_895_201,
@@ -371,6 +396,7 @@ def _fetch_unlocked(asset: Asset, progress: bool) -> Path:
         snapshot_download(
             repo_id=asset.hf_repo,
             repo_type="dataset",
+            revision=HF_REVISION[f"datasets/{asset.hf_repo}"],
             allow_patterns=list(asset.hf_patterns),
             local_dir=str(tmp),
         )

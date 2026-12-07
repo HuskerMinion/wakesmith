@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -26,13 +27,33 @@ import soundfile as sf
 
 from . import recordings
 from .project import Project
-from .real import SR, read_16k_mono
+from .real import SR, RealData, flat_name, read_16k_mono
 
 KIND = "take"
 
 
 def _index(p: Project) -> Path:
     return p.path("devices", "takes.json")
+
+
+def heldout_names(p: Project) -> set[str]:
+    """The prepared names (real.flat_name) of the held-out takes from device take runs: the clips a
+    test or pick can count misses on, since a run recorded on purpose keeps every call."""
+    files = {f for f in done(p).values() if f}
+    if not files:
+        return set()
+    try:
+        real = RealData(p)
+        rec = p.path("recordings", "pos").resolve()
+        return {
+            flat_name(s, f)
+            for s in real.of_kind("wake")
+            if real.sources[s].resolve() == rec
+            for f in real.heldout(s)
+            if f in files
+        }
+    except (OSError, ValueError):
+        return set()
 
 
 def done(p: Project) -> dict[str, str]:
@@ -43,6 +64,23 @@ def done(p: Project) -> dict[str, str]:
         return d if isinstance(d, dict) else {}
     except (json.JSONDecodeError, OSError):
         return {}
+
+
+def _takes_locked(p: Project):
+    """takes.json and take_times.json change under recordings' lock (re-entrant in a thread): a take
+    is a recording and its entries together."""
+    return recordings.locked(p)
+
+
+def forget_file(p: Project, name: str) -> None:
+    """A recording deleted from recordings/pos: a device take that became it now names no file ("",
+    so it isn't brought in again), and a page take given that name later isn't counted as one."""
+    with _takes_locked(p):
+        seen = done(p)
+        hit = [k for k, v in seen.items() if v == name]
+        if hit:
+            seen.update(dict.fromkeys(hit, ""))
+            _write_json(_index(p), seen)
 
 
 MODES = ("alternate", "train", "test")
@@ -190,49 +228,165 @@ def add(p: Project, items: list[tuple[str, str, Path, dict]]) -> tuple[int, int,
     seen, roles, sessions = done(p), runs(p), _load(_sessions_path(p))
     added = unreadable = refused = 0
     for cid, device, wav, meta in items:
-        if cid in seen:
-            continue
-        at = take_time(wav, meta)
-        key = run_key(device, meta, at, sessions)
-        role = roles.get(key) or next_role(p, roles)  # a run gets its role with its first take in
-        try:
-            a = read_16k_mono(wav)
-            buf = io.BytesIO()
-            sf.write(
-                buf,
-                np.clip(np.round(a * 32768), -32768, 32767).astype(np.int16),  # 16 kHz: exact
-                SR,
-                format="WAV",
-                subtype="PCM_16",
-            )
-            r = recordings.add(
-                p,
-                "pos",
-                buf.getvalue(),
-                condition=condition(device, meta),
-                heldout=role == "test",
-                choose=False,
-            )
-        except recordings.LabelsError:  # recordings' labels.csv needs a person: try again after
-            unreadable += 1
-            continue
-        except ValueError:  # silent, too short or long, an odd rate: the same next time
-            seen[cid] = ""
-            refused += 1
-            _in_run(p, sessions, device, key, at, meta)
-        except (RuntimeError, OSError):  # unreadable, maybe still being written: next time
-            unreadable += 1
-            continue
-        else:
-            seen[cid] = r["file"]
-            added += 1
-            _in_run(p, sessions, device, key, at, meta)
-            if key not in roles:
-                roles[key] = role
-                _write_json(_runs_path(p), roles)
-        # after each one: interrupted, at most the take being added comes in twice
-        _write_json(_index(p), seen)
+        # the recording, its time and its takes.json entry in one step: a new version copying the
+        # project, or a delete on the page, sees all of them or none (recordings' lock, re-entrant)
+        with recordings.locked(p):
+            if cid in seen:
+                continue
+            at = take_time(wav, meta)
+            key = run_key(device, meta, at, sessions)
+            # a run gets its role with its first take in
+            role = roles.get(key) or _role_heard_elsewhere(p, device, at) or next_role(p, roles)
+            if _heard_elsewhere_as_other(p, device, at, role):
+                # the same call, recorded on another device in the other role: trained on there and
+                # tested here (or the reverse) it would leak; that device's take stands for it
+                seen[cid] = ""
+                refused += 1
+                _in_run(
+                    p, sessions, device, key, at, meta
+                )  # still part of its run, as a refused one
+                with _takes_locked(p):
+                    cur = done(p)
+                    cur[cid] = ""
+                    _write_json(_index(p), cur)
+                continue
+            try:
+                a = read_16k_mono(wav)
+                buf = io.BytesIO()
+                sf.write(
+                    buf,
+                    np.clip(np.round(a * 32768), -32768, 32767).astype(np.int16),  # 16 kHz: exact
+                    SR,
+                    format="WAV",
+                    subtype="PCM_16",
+                )
+                r = recordings.add(
+                    p,
+                    "pos",
+                    buf.getvalue(),
+                    condition=condition(device, meta),
+                    heldout=role == "test",
+                    choose=False,
+                )
+            except recordings.LabelsError:  # recordings' labels.csv needs a person: try again after
+                unreadable += 1
+                continue
+            except ValueError:  # silent, too short or long, an odd rate: the same next time
+                seen[cid] = ""
+                refused += 1
+                _in_run(p, sessions, device, key, at, meta)
+            except (RuntimeError, OSError):  # unreadable, maybe still being written: next time
+                unreadable += 1
+                continue
+            else:
+                seen[cid] = r["file"]
+                added += 1
+                if at:  # device clips saved around it follow its role (rounds.apply)
+                    with _takes_locked(p):
+                        times = _load(_times_path(p))
+                        times[cid] = at
+                        _write_json(_times_path(p), times)
+                _in_run(p, sessions, device, key, at, meta)
+                if key not in roles:
+                    roles[key] = role
+                    _write_json(_runs_path(p), roles)
+            # after each one: interrupted, at most the take being added comes in twice. Merged into the
+            # file as it is now: a take deleted meanwhile (forget_file) stays forgotten
+            with _takes_locked(p):
+                cur = done(p)
+                cur[cid] = seen[cid]
+                _write_json(_index(p), cur)
     return added, unreadable, refused
+
+
+NEAR_TAKE_S = 60  # a device clip this close to a take from the same device may be the same call
+NEAR_OTHER_S = 10  # from another device (which heard the call too), clocks a little apart
+
+
+def _times_path(p: Project) -> Path:
+    return p.path("devices", "take_times.json")
+
+
+_NAME_TIME = re.compile(r"(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})")
+
+
+def take_roles(p: Project) -> dict[str, list[tuple[float, bool]]]:
+    """{device: [(time, held out), ...]} of the device takes in recordings now (deleted ones gone; a
+    take's train/test as it is set now). A take from before 0.4.14 has no time recorded: the one in
+    its name is used when there is one (UTC, as TECHO5 names its clips)."""
+    times = _load(_times_path(p))
+    try:
+        held = recordings._held(recordings.folder(p, "pos"))
+    except (OSError, ValueError):
+        held = set()
+    out: dict[str, list[tuple[float, bool]]] = {}
+    for cid, f in done(p).items():
+        if not f or "/" not in cid:
+            continue
+        at = str(times.get(cid) or "")
+        if not at and (m := _NAME_TIME.search(cid.split("/", 1)[1])):
+            at = "{}-{}-{}T{}:{}:{}Z".format(*m.groups())
+        t = _secs(at)
+        if t is not None:
+            out.setdefault(cid.split("/", 1)[0], []).append((t, f in held))
+    return out
+
+
+BOTH = "both"  # near_take: takes of both roles that close (the clip is left out of both)
+
+
+def near_take(roles: dict, device: str, at: str) -> bool | str | None:
+    """For a device clip: True when the takes near it are held out (the clip is held out with them),
+    False when they train (the clip trains with them, never tests their own call), BOTH when there are
+    both, None when no take is that close. Near: within NEAR_TAKE_S on the clip's own device, within
+    NEAR_OTHER_S on another one (which may have heard the same call)."""
+    now = _secs(at)
+    if now is None:
+        return None
+    near = {
+        h
+        for dev, ts in roles.items()
+        for t, h in ts
+        if abs(t - now) <= (NEAR_TAKE_S if dev == device else NEAR_OTHER_S)
+    }
+    return BOTH if len(near) == 2 else next(iter(near), None)
+
+
+def _role_heard_elsewhere(p: Project, device: str, at: str) -> str:
+    """A new run's role when another device recorded a take of the same call (within NEAR_OTHER_S):
+    that take's, so one call isn't trained on from one device and tested from another; "" otherwise."""
+    now = _secs(at)
+    if now is None:
+        return ""
+    near = {
+        h
+        for dev, ts in take_roles(p).items()
+        if dev != device
+        for t, h in ts
+        if abs(t - now) <= NEAR_OTHER_S
+    }
+    return ("test" if near == {True} else "train") if len(near) == 1 else ""
+
+
+def _heard_elsewhere_as_other(p: Project, device: str, at: str, role: str) -> bool:
+    """Whether a take of the same call (within NEAR_OTHER_S) on another device has the other role."""
+    now = _secs(at)
+    if now is None:
+        return False
+    return any(
+        h != (role == "test")
+        for dev, ts in take_roles(p).items()
+        if dev != device
+        for t, h in ts
+        if abs(t - now) <= NEAR_OTHER_S
+    )
+
+
+def held_out_clip(roles: dict, device: str, at: str, holdout_from: str) -> bool:
+    """Whether rounds.apply holds a device clip out: as the take it may be the same call as, else from
+    holdout_from on."""
+    r = near_take(roles, device, at)
+    return at >= holdout_from if r is None else r is True  # BOTH: apply leaves it out
 
 
 def _in_run(p: Project, sessions: dict, device: str, key: str, at: str, meta: dict) -> None:

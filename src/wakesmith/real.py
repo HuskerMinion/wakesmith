@@ -324,3 +324,21 @@ def windows(a: np.ndarray, win_s: float = 2.0, hop_s: float = 0.5) -> list[np.nd
     if len(a) < win:
         a = np.concatenate([np.zeros(win - len(a), np.float32), a])
     return [a[e - win : e] for e in range(win, len(a) + 1, int(hop_s * SR))]
+
+
+def held_fingerprint(p: Project) -> str | None:
+    """A fingerprint of the prepared recordings (real/ and real_neg/, train and test: names and sizes),
+    which the features, the models and the test record or compare: a model trained on one split is
+    never tested on another, where a clip it learned from could be a test clip. None when there are
+    none prepared (archived, or never made)."""
+    import hashlib
+
+    files = sorted(
+        (str(f.relative_to(p.dir)), f.stat().st_size)
+        for d in (p.path("real"), p.path("real_neg"))
+        if d.is_dir()
+        for f in d.rglob("*.wav")
+    )
+    if not files:
+        return None
+    return hashlib.sha256(repr(files).encode()).hexdigest()[:16]

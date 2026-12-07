@@ -214,8 +214,8 @@ def test_too_large_is_413(client, token):
     # a body that says it's small but isn't
     h = {"Authorization": f"Bearer {token}", "Content-Type": "multipart/form-data; boundary=x"}
 
-    def chunks():
-        for _ in range(40):
+    def chunks():  # past the whole-request limit (room audio's 24 MB)
+        for _ in range(inbox.BODY_MAX_BYTES // 65536 + 2):
             yield b"\0" * 65536
 
     assert client.post("/api/clips", content=chunks(), headers=h).status_code == 413
@@ -436,8 +436,8 @@ def test_device_paths_get_the_inbox_answer_shape_when_refused(client, token):
 
 def test_too_large_says_both_limits(client, token):
     r = _send(client, token, audio=_wav(seconds=70))
-    assert r.status_code == 413 and "2000000" in r.json()["error"]
-    assert str(inbox.BODY_MAX_BYTES) in r.json()["error"]
+    # under the whole-request limit (room audio's), over a clip's: the clip's limit is named
+    assert r.status_code == 413 and "the limit for nearmiss is 2000000" in r.json()["error"]
 
 
 def test_folder_setting_refuses_bad_input(client):
@@ -500,3 +500,158 @@ def test_a_line_starting_with_the_boundary_and_more_stays_in_the_part():
         b"\r\n--XX--\r\n"
     )
     assert _parts(body, "XX") == {"audio": b"ab\r\n--XXcd\r\nef"}
+
+
+AMBIENT_META = {
+    "name": "20261120-213000",
+    "device": "den",
+    "kind": "ambient",
+    "at": "2026-11-20T21:30:00Z",
+    "frame": "heard",
+    "rate": 16000,
+    "dur_s": 600.0,
+    "playing_s": [[12.5, 80.0]],
+}
+
+
+def test_room_audio_is_stored_up_to_ten_minutes_and_never_synced(client, token, monkeypatch):
+    noted = []
+    monkeypatch.setattr(client.app.state.arrivals, "note", lambda *a, **k: noted.append(a))
+    ten = _wav(seconds=600)  # 19.2 MB: over a clip's limit, inside room audio's
+    assert inbox.AUDIO_MAX_BYTES < len(ten) <= inbox.AMBIENT_MAX_BYTES
+    r = _send(client, token, meta=AMBIENT_META, audio=ten)
+    assert r.status_code == 200, r.text
+    assert r.json() == {"ok": True, "stored": "den/ambient/20261120-213000.wav"}
+    assert (inbox.folder() / "den" / "ambient" / "20261120-213000.json").exists()
+    assert noted == []  # no wake word syncs on room audio
+    # a clip of another kind that long is still refused, and so is room audio past 10 min
+    assert _send(client, token, audio=ten).status_code == 413
+    with pytest.raises(inbox.TooLarge):
+        inbox.store(b"\0" * (inbox.AMBIENT_MAX_BYTES + 1), json.dumps(AMBIENT_META).encode())
+    # room audio needs no model; other kinds still do
+    bad = {k: v for k, v in META.items() if k != "model"}
+    assert _send(client, token, meta=bad).status_code == 400
+
+
+def test_room_audio_past_the_per_device_total_is_refused(client, token, monkeypatch):
+    one = _wav(seconds=60)
+    monkeypatch.setattr(inbox, "AMBIENT_MAX_TOTAL", len(one) * 2)
+    for i in range(2):
+        meta = {**AMBIENT_META, "name": f"20261120-21300{i}"}
+        assert _send(client, token, meta=meta, audio=one).status_code == 200
+    third = {**AMBIENT_META, "name": "20261120-213009"}
+    assert _send(client, token, meta=third, audio=one).status_code == 413
+    other = {**AMBIENT_META, "name": "20261120-213009", "device": "kitchen"}  # per device
+    assert _send(client, token, meta=other, audio=one).status_code == 200
+
+
+def test_gated_clips_are_taken(client, token):
+    r = _send(
+        client, token, meta={**META, "kind": "gated", "name": "20261120-012758-368-s1-p0.85-c0.85"}
+    )
+    assert r.status_code == 200 and r.json()["stored"].startswith("kitchen/gated/"), r.text
+
+
+def test_the_import_never_takes_room_audio(home, tmp_path):
+    from wakesmith import project, rounds
+
+    p = project.create("hey jarvis", "hey_jarvis")
+    src = tmp_path / "incoming"
+    for kind, name, meta in (
+        ("wake", "a", {**META, "kind": "wake", "name": "a"}),
+        ("gated", "g", {**META, "kind": "gated", "name": "g"}),
+        ("ambient", "r", AMBIENT_META),
+        ("ambient", "nosidecar", None),
+    ):
+        d = src / "kitchen" / kind
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"{name}.wav").write_bytes(_wav(1.0))
+        if meta:
+            (d / f"{name}.json").write_text(json.dumps(meta))
+    r = rounds.import_folder(p, src)
+    assert r["added"] == 2 and sorted(c["kind"] for c in rounds.load(p)) == ["gated", "wake"]
+    # with a model filter, room audio (no model) isn't counted as skipped either
+    q = project.create("hey jarvis", "hey_jarvis_2")
+    r = rounds.import_folder(q, src, META["model"])
+    assert r["added"] == 2 and r["skipped"] == 0
+
+
+def test_uploads_held_in_memory_at_once_are_bounded(monkeypatch):
+    from wakesmith.web import server
+
+    made = []
+    real = server.asyncio.Semaphore
+    monkeypatch.setattr(server.asyncio, "Semaphore", lambda n: made.append(n) or real(n))
+    server.create_app("ui-token-for-the-page-0123")
+    assert server.UPLOADS_AT_ONCE in made
+    assert server.UPLOADS_AT_ONCE * inbox.BODY_MAX_BYTES <= 128_000_000
+
+
+def test_an_upload_waiting_too_long_for_a_slot_is_told_to_retry(home, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from wakesmith.web import server
+
+    monkeypatch.setattr(server, "UPLOADS_AT_ONCE", 0)  # every slot taken (by stalled uploads, say)
+    monkeypatch.setattr(server, "UPLOAD_WAIT_S", 0.05)
+    with TestClient(server.create_app(UI_TOKEN), base_url="http://localhost") as c:
+        tok = c.post(f"/api/device-upload/token?token={UI_TOKEN}").json()["token"]
+        r = _send(c, tok)
+    assert r.status_code == 503 and "try again" in r.text
+
+
+def test_a_stalled_upload_gives_its_slot_back(home, monkeypatch):
+    import asyncio
+
+    from fastapi.testclient import TestClient
+    from starlette.requests import Request
+
+    from wakesmith.web import server
+
+    monkeypatch.setattr(server, "UPLOAD_READ_S", 0.05)
+    monkeypatch.setattr(server, "UPLOADS_AT_ONCE", 1)
+    app = server.create_app(UI_TOKEN)
+    with TestClient(app, base_url="http://localhost") as c:
+        tok = c.post(f"/api/device-upload/token?token={UI_TOKEN}").json()["token"]
+        route = next(r for r in app.routes if getattr(r, "path", "") == "/api/clips")
+        sent = iter([{"type": "http.request", "body": b"--XX\r\n", "more_body": True}])
+
+        async def receive():
+            try:
+                return next(sent)
+            except StopIteration:
+                await asyncio.sleep(10)  # the sender stops sending
+
+        scope = {"type": "http", "method": "POST", "path": "/api/clips", "query_string": b"",
+                 "headers": [(b"authorization", f"Bearer {tok}".encode()),
+                             (b"content-type", b"multipart/form-data; boundary=XX")],
+                 "client": ("127.0.0.1", 1), "server": ("localhost", 80), "scheme": "http"}  # fmt: skip
+        r = asyncio.run(route.endpoint(Request(scope, receive)))
+        assert r.status_code == 408
+        assert _send(c, tok).status_code == 200  # its one slot is free again
+
+
+def test_a_trickling_upload_runs_out_of_time(home, monkeypatch):
+    import asyncio
+
+    from fastapi.testclient import TestClient
+    from starlette.requests import Request
+
+    from wakesmith.web import server
+
+    monkeypatch.setattr(server, "UPLOAD_TOTAL_S", 0.2)
+    app = server.create_app(UI_TOKEN)
+    with TestClient(app, base_url="http://localhost") as c:
+        tok = c.post(f"/api/device-upload/token?token={UI_TOKEN}").json()["token"]
+        route = next(r for r in app.routes if getattr(r, "path", "") == "/api/clips")
+
+        async def receive():  # a byte now and then, never stalling long enough on its own
+            await asyncio.sleep(0.02)
+            return {"type": "http.request", "body": b"x", "more_body": True}
+
+        scope = {"type": "http", "method": "POST", "path": "/api/clips", "query_string": b"",
+                 "headers": [(b"authorization", f"Bearer {tok}".encode()),
+                             (b"content-type", b"multipart/form-data; boundary=XX")],
+                 "client": ("127.0.0.1", 1), "server": ("localhost", 80), "scheme": "http"}  # fmt: skip
+        r = asyncio.run(route.endpoint(Request(scope, receive)))
+        assert r.status_code == 408

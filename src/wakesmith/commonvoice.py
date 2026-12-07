@@ -2,7 +2,7 @@
 
 The dataset is the Common Voice 17.0 English layout (as on the Hugging Face mirror
 fsicoli/common_voice_17_0): transcript/en/{train,dev,test}.tsv and audio/en/<split>/*.tar of MP3s.
-`wakesmith commonvoice download` fetches it (about 47 GB); set commonvoice.dataset to use a copy you
+`wakesmith commonvoice-download` fetches it (about 47 GB); set commonvoice.dataset to use a copy you
 already have.
 
 For a phrase, wakesmith finds the takes whose transcript contains it word for word, cuts the phrase
@@ -188,7 +188,7 @@ def prepare(p: Project, log: Callable[[str], None] = print) -> dict:
     ds = dataset(p)
     if not present(ds):
         raise RuntimeError(
-            f"Common Voice isn't at {ds}: run `wakesmith commonvoice download`, or set commonvoice.dataset"
+            f"Common Voice isn't at {ds}: run `wakesmith commonvoice-download`, or set commonvoice.dataset"
         )
     home = extract(ds, p.phrase, log)
     with open(home / "index.tsv", newline="") as f:
@@ -235,6 +235,11 @@ def download(log: Callable[[str], None] = print) -> Path:
     pats = [f"transcript/en/{s}.tsv" for s in SPLITS] + [f"audio/en/{s}/*" for s in SPLITS]
     log(f"downloading Common Voice 17.0 English (CC0, about 47 GB) to {ds}")
     snapshot_download(
-        HF_REPO, repo_type="dataset", local_dir=str(ds), allow_patterns=pats, max_workers=4
+        HF_REPO,
+        repo_type="dataset",
+        revision=assets.HF_REVISION[f"datasets/{HF_REPO}"],
+        local_dir=str(ds),
+        allow_patterns=pats,
+        max_workers=4,
     )
     return ds

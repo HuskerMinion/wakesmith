@@ -4,7 +4,13 @@ Candidates trained from different seeds make different mistakes, while real call
 them, so their mean fires less on noise without missing calls. On one house's held-out sets, at the same
 budget of 5 false triggers, the mean of 3 candidates caught 21 calls / 144 far-away calls / 186 calls over
 TV, against 18 / 123 / 163 for the best single candidate. The file is about N times the size of one model
-and needs N times its tensor arena, and runs anywhere a single microWakeWord model runs.
+and needs N times its tensor arena, and uses only the operator types a single model uses.
+
+Device runtimes can cap how many operators a model has, counted over all its subgraphs (one caps it at
+DEVICE_MAX_OPERATORS, 256, and refuses a bigger file at load). Each candidate adds about 66 (54 in the
+main graph, 12 in the one that sets up its state), so 3 candidates fit and 4 don't: by default the kept
+candidate and the next 2 best by the pick (DEFAULT_CANDIDATES) are combined, and any build over the cap is
+refused, leaving an earlier combined model as it was.
 
 <project>/mww/combined/
   tflite_stream_state_internal_quant/stream_state_internal_quant.tflite   the model
@@ -36,6 +42,47 @@ WEIGHTS = "best_weights.weights.h5"
 # microWakeWord's usual tensor arena for one model of this architecture (export.py); a combined model
 # holds one copy of every candidate's state and activations
 ARENA_PER_MODEL = 30000
+DEVICE_MAX_OPERATORS = 256  # operators over all subgraphs some device runtimes load at most
+DEFAULT_CANDIDATES = 3  # combined when none are named: about 200 operators
+
+
+def operator_count(path: Path) -> int | None:
+    """Operators in a .tflite file, over all its subgraphs (read from the flatbuffer, no TensorFlow);
+    None when the file isn't a TFLite model."""
+    b = Path(path).read_bytes()
+    if b[4:8] != b"TFL3":
+        return None
+
+    def num(i: int, size: int, signed: bool = False) -> int:
+        if i < 0 or i + size > len(b):
+            raise IndexError(i)
+        return int.from_bytes(b[i : i + size], "little", signed=signed)
+
+    def u32(i: int) -> int:
+        return num(i, 4)
+
+    def field(table: int, n: int) -> int | None:  # where field n of a table is, None when unset
+        vt = table - num(table, 4, signed=True)
+        if 4 + 2 * n >= num(vt, 2):
+            return None
+        off = num(vt + 4 + 2 * n, 2)
+        return table + off if off else None
+
+    def vector(at: int | None) -> list[int]:  # a vector of tables: where each table is
+        if at is None:
+            return []
+        v = at + u32(at)
+        if 4 + 4 * u32(v) > len(b) - v:
+            raise IndexError(v)
+        return [v + 4 + 4 * i + u32(v + 4 + 4 * i) for i in range(u32(v))]
+
+    try:
+        model = u32(0)
+        return sum(
+            len(vector(field(g, 3))) for g in vector(field(model, 2))
+        )  # subgraphs' operators
+    except (IndexError, ValueError):
+        return None
 
 
 def folder(p: Project) -> Path:
@@ -115,7 +162,7 @@ def available(p: Project, previous: bool = False) -> list[dict]:
 def combine(
     p: Project, candidates: list[int] | None = None, log=print, previous: bool = False
 ) -> Path:
-    """Build the combined model from `candidates` (numbers; default: every one with weights) and return
+    """Build the combined model from `candidates` (numbers; default: the DEFAULT_CANDIDATES best) and return
     its path. previous: from the previous round's candidates (mww/candidates.previous). Never touches
     mww/trained or the candidates."""
     have = {c["n"]: c for c in available(p, previous)}
@@ -129,7 +176,9 @@ def combine(
             )
         use = [have[n] for n in dict.fromkeys(candidates)]
     else:
-        use = list(have.values())
+        use = sorted(
+            _best(p, list(have.values()), previous)[:DEFAULT_CANDIDATES], key=lambda c: c["n"]
+        )
     if len(use) < 2:
         raise ValueError(
             f"combining needs at least 2 trained candidates; {p.name} has {len(have)}"
@@ -167,6 +216,13 @@ def combine(
         built = build / TFLITE
         if rc != 0 or not built.exists():
             raise RuntimeError(f"combining the candidates failed (exit {rc}): see {log_file}")
+        ops = operator_count(built)
+        if ops is not None and ops > DEVICE_MAX_OPERATORS:
+            raise ValueError(
+                f"the combined model of {len(use)} candidates has {ops} operators; device runtimes"
+                f" may refuse more than {DEVICE_MAX_OPERATORS}: combine fewer (about"
+                f" {DEVICE_MAX_OPERATORS * len(use) // ops} fit)"
+            )
         shutil.rmtree(out / TFLITE.parent, ignore_errors=True)
         (out / TFLITE.parent).mkdir()
         os.replace(built, out / TFLITE)
@@ -177,7 +233,9 @@ def combine(
             "seconds": round(time.time() - t0, 1),
             "bytes": (out / TFLITE).stat().st_size,
             "tensor_arena_size": ARENA_PER_MODEL * len(use),
+            "operators": ops,
             "previous": previous,
+            "recordings": _round_recordings(p, previous),
             # FLEURS as background in any candidate's features (their recipe records): for the
             # combined model's license note
             "speech_background": any(_used_speech(p, c["n"], previous) for c in use),
@@ -187,6 +245,39 @@ def combine(
         shutil.rmtree(build, ignore_errors=True)
     log(f"mww: combined model of {names}: {meta['bytes'] / 1024:.0f} KB in {meta['seconds']:.0f} s")
     return out / TFLITE
+
+
+def _best(p: Project, cands: list[dict], previous: bool) -> list[dict]:
+    """The candidates best first: the kept one, then on the terms the pick chose by (candidates.strength:
+    the matched-false-trigger curve, or calls caught at the cutoff for an older pick.json); in number
+    order when there is no pick to go by."""
+    from .candidates import strength
+
+    try:
+        pick = json.loads((candidates_dir(p, previous) / "pick.json").read_text())
+    except (OSError, ValueError):
+        return cands
+    seen = {
+        c.get("n"): c
+        for c in pick.get("candidates", [])
+        if isinstance(c, dict) and not c.get("failed")
+    }
+    key = strength(list(seen.values()))
+
+    def rank(c: dict):
+        s = seen.get(c["n"])
+        return (c["n"] != pick.get("picked"), s is None, key(s) if s else (), c["n"])
+
+    return sorted(cands, key=rank)
+
+
+def _round_recordings(p: Project, previous: bool) -> str | None:
+    """The fingerprint of the recordings the candidates of that round were trained beside (pick.json
+    "recordings", real.held_fingerprint), if recorded."""
+    try:
+        return json.loads((candidates_dir(p, previous) / "pick.json").read_text()).get("recordings")
+    except (OSError, ValueError, AttributeError):
+        return None
 
 
 def _used_speech(p: Project, n: int, previous: bool) -> bool:

@@ -147,7 +147,14 @@ def _create(p: Project, note: str) -> Project:
                 shutil.copy2(p.path("devices", "clips.json"), q.path("devices", "clips.json"))
             # deleted clips stay deleted, and device takes already in recordings/ (copied above) don't
             # come in a second time
-            for keep in ("deleted.json", "takes.json", "take_runs.json", "take_sessions.json"):
+            for keep in (
+                "deleted.json",
+                "deleted_log.json",
+                "takes.json",
+                "take_runs.json",
+                "take_sessions.json",
+                "take_times.json",
+            ):
                 if p.path("devices", keep).exists():
                     q.path("devices").mkdir(exist_ok=True)
                     shutil.copy2(p.path("devices", keep), q.path("devices", keep))
@@ -201,7 +208,10 @@ def prepare(q: Project, log=print, device: str = "auto") -> dict:
     if held:
         out["holdout_from"] = held
         out["devices"] = rounds.apply(q, held)
-        log(f"device clips from {held} UTC on are held out: {json.dumps(out['devices'])}")
+        log(
+            f"device clips from {held} UTC on are held out (a clip by a device take goes with it): "
+            f"{json.dumps(out['devices'])}"
+        )
     q.path("devices").mkdir(exist_ok=True)
     q.path("devices", "version.json").write_text(json.dumps(out, indent=1))
     return out
