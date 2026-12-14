@@ -36,9 +36,10 @@ version on).
 labels the clear clips as a sync does.
 
 **`wakesmith bench`: compare models on a device's own wake engine.** If you have a device wake engine
-built as a scoring program (see the README), `wakesmith bench` scores your models with it (the device's
-own front end, smoothing and lead-in, on the zserge or exact front end, at any input gain) and compares
-them at the same false-wake count as a baseline model, such as the one on your devices: calls caught per
-group of clips, with groups such as clips recorded while something was playing matched at their own
-cutoff. wakesmith's own test stays the quick one; the bench is the check before a model goes to devices.
-No engine ships with wakesmith.
+built as a scoring program (see [Testing on a device's own
+engine](README.md#testing-on-a-devices-own-engine)), `wakesmith bench` scores your models with it (the
+device's own front end, smoothing and lead-in, on the zserge or exact front end, at any input gain) and
+compares them at the same false-wake count as a baseline model, such as the one on your devices: calls
+caught per group of clips, with groups such as clips recorded while something was playing matched at
+their own cutoff. wakesmith's own test stays the quick one; the bench is the check before a model goes
+to devices. No engine ships with wakesmith.

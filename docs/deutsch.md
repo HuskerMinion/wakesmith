@@ -13,13 +13,15 @@ Seite heißen.
 - **System:** Linux (z. B. Ubuntu), Windows 11 mit WSL2 oder macOS mit Apple-Silicon (dort rechnet
   die Apple-GPU).
 - **Grafikkarte:** NVIDIA, Intel Arc, Apple-Silicon oder AMD (experimentell). Ohne GPU geht es auch, nur langsamer.
-- **Speicher:** etwa 25 GB freier Plattenplatz, 16 GB RAM oder mehr
+- **Speicher:** etwa 50 GB freier Plattenplatz (plus rund 20 GB pro Projekt während des Trainings),
+  16 GB RAM oder mehr
+- **Python 3.10 bis 3.12** (uv lädt 3.12 bei Bedarf selbst)
 - **Mikrofon** für echte Aufnahmen im Browser. Deine Stimme und die deiner Familie machen das Modell
   viel besser.
 
 ## 1. Installieren
 
-Lade die neueste `wakesmith-<version>-py3-none-any.whl` (0.4.0 oder neuer) von der
+Lade die neueste `wakesmith-<version>-py3-none-any.whl` (0.4.15 oder neuer) von der
 [Releases-Seite](https://github.com/HuskerMinion/wakesmith/releases) herunter. Dann in einem
 Terminal, im Ordner mit der Datei:
 
@@ -28,7 +30,7 @@ sudo apt install espeak-ng git                       # Debian/Ubuntu; espeak-ng 
 # auf macOS stattdessen: brew install espeak-ng git
 curl -LsSf https://astral.sh/uv/install.sh | sh      # uv installiert Python-Programme
 uv tool install --python 3.12 ./wakesmith-<version>-py3-none-any.whl
-wakesmith setup      # passendes PyTorch für deine GPU, lädt ~24 GB Daten
+wakesmith setup      # passendes PyTorch für deine GPU, lädt ~25 GB Daten
 wakesmith serve      # dann http://localhost:8765/ im Browser öffnen
 ```
 
@@ -93,8 +95,8 @@ einmal. Der Tab **Common Voice** hilft bei Deutsch noch nicht.
 **Train** startet das Training. Fortschritt und Restzeit stehen auf der Seite **Training**.
 
 Beim ersten deutschen Wort werden die deutschen Stimmen geladen (etwa 0,5 GB). Bei der Größe
-**Standard** dauert ein Durchlauf mit einer GPU etwa eine halbe Stunde (gemessen auf einer RTX 5060 Ti),
-ein **Quick test** etwa 10 Minuten; ohne GPU deutlich länger.
+**Standard** dauert ein Durchlauf mit einer GPU etwa 15 bis 30 Minuten (15 auf einer RTX 5060 Ti),
+ein **Quick test** etwa 8 Minuten; ohne GPU deutlich länger.
 
 Beim ersten Durchlauf hört Whisper alle ähnlich klingenden Aufnahmen ab und lässt die weg, die es als
 das Wort selbst hört. Sonst lernt das Modell, sein eigenes Wort zu
@@ -104,7 +106,7 @@ etwa eine halbe Stunde, nur einmal.
 ## 6. Ergebnis prüfen und exportieren
 
 Unter **Results & export** siehst du, wie viele deiner zurückgelegten Aufnahmen erkannt werden und wie
-oft das Modell pro Stunde fälschlich auslöst. Dort wählst du die Schwelle (**cutoff**) und lädst das
+oft das Modell pro Tag fälschlich auslöst. Dort wählst du die Schwelle (**cutoff**) und lädst das
 Modell herunter:
 
 - **microWakeWord:** `.tflite` und `.json` plus ein ESPHome-YAML-Schnipsel
@@ -122,6 +124,13 @@ Deutsch, mit:
 - Im Alltag: Wie oft reagiert das Gerät bei 20 Versuchen? Und wie oft löst es pro Tag ungewollt aus?
 - Klingen die deutschen Stimmen bei **Hear it** richtig? Passen die vorgeschlagenen Sound-alikes?
 - Bei Fehlern: die letzten Zeilen aus dem Protokoll auf der Seite **Training**
+
+## Mehr Funktionen
+
+Weitere Funktionen beschreibt die [englische README](../README.md): Aufnahmen von Geräten
+(**Device clips**, mit Whisper auf Deutsch), **Record a room**, neue Versionen (**New version**,
+mit der Angabe, wie sicher das Ergebnis ist), die Warteschlange (**Queue**) und Updates über die
+Seite **Hardware**.
 
 ## Lizenzen
 

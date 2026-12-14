@@ -138,8 +138,8 @@ def train(
     last: str = typer.Option("export", "--to", help="last stage"),
     cpu: bool = typer.Option(False, "--cpu", help=CPU_HELP),
 ) -> None:
-    """Run the pipeline (stages: generate real mww-features mww-train oww-features oww-train
-    test export). Finished work is reused: generation resumes, `--from real` retrains after your
+    """Run the pipeline (stages: generate check-clips real commonvoice conversational mww-features
+    mww-train oww-features oww-train test export). Finished work is reused: generation resumes, `--from real` retrains after your
     recordings or labels change."""
     from . import pipeline, project
 
@@ -317,7 +317,8 @@ def bench(
 ) -> None:
     """Compare models with a device's own wake engine, each at the baseline's false-wake level: calls
     caught per group at an equal number of false wakes. Scores are cached by model, clip list (and its
-    files' sizes and times), engine build, front end and gain. See bench.py and engine.py."""
+    files' sizes and times), engine build, front end and gain. The README's "Testing on a device's own
+    engine" describes the clip list and the engine."""
     from . import assets
     from . import bench as b
     from . import engine as eng
