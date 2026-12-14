@@ -222,6 +222,31 @@ It is off until you turn it on; nothing is sent anywhere else, and audio never i
 - **Other microWakeWord engines** (see [below](#results-from-one-household)): exported models record the
   audio front end they were trained on.
 
+### Comparing models on a device's own engine
+
+wakesmith's test rebuilds a device's audio front end in Python; the steps after it are its own. When you
+have the device's wake engine built as a scoring program (none ships with wakesmith; it reads a clip
+list and a model folder from `VPWAKE_*` environment variables and writes one peak score per clip, as the
+techo5 project's `vpwake` test binary does), `wakesmith bench` scores with the real thing and compares
+models at the same number of false wakes as a baseline, such as the model on your devices:
+
+```
+export WAKESMITH_DEVICE_ENGINE=/path/to/vpwake
+wakesmith bench clips.tsv live=live.tflite new=new.tflite --baseline live --cutoff 0.79 \
+  --separate playing=0.75 --front zserge --gain 0 --gain -12
+```
+
+`clips.tsv` lists one clip per line: a name, the path to a 16 kHz mono WAV, the label (`call`, `miss`
+for a call the device missed, or `false`) and, optionally, a group (otherwise the part of the name before
+`|`). The baseline's false wakes at its cutoff set the budget; every other model gets the lowest cutoff
+that stays within it, and the table shows the calls each catches per group. A group given with
+`--separate` (e.g. clips recorded while something was playing, which devices judge with their own
+threshold) is matched on its own. Each model is scored without its front-end tag, so `--front` decides
+(`zserge`, or `exact`, TFLite Micro's, also taken as `tflm`). `--engine` gives the engine instead of
+the variable, `--prime` the seconds of lead-in it hears before each clip (3), and `--save` also writes
+the tables as JSON. Scores are cached by model, clip list (and each file's size and time), engine build,
+front end and gain, so adding a model scores only that one.
+
 ## Other languages (experimental)
 
 Eine Anleitung auf Deutsch: [docs/deutsch.md](docs/deutsch.md).
@@ -309,8 +334,25 @@ that save a clip when they fire collect them for you. Real voices > Device clips
 such clips (a `.json` next to each with `at`, `device`, `model`, `score` is read), transcribes them with
 Whisper in the background (installed with wakesmith; faster-whisper, Home Assistant's engine, is used
 when it's installed). Clips whose transcript has none of the phrase's words are labeled "not the phrase"
-by themselves; the rest wait under *Listen*, because only a person can tell a call from the TV saying the
-phrase. *Quick check* plays them one at a time (Y the phrase, N not the phrase, L leave out). Each clip shows what the device saved it as (wake, near miss, mistake, noise) and its file
+by themselves, unless the model fired on them: a call is often written down as "Yeah." or "Okay.", so
+those wait too, unless Whisper, listening again, clearly hears no call; the rest wait under *Listen*,
+because only a person can tell a call from the TV saying the phrase. Where no TV or speaker in the house
+says it, *Label clear calls by themselves* (Sync automatically) labels the clips Whisper heard the whole
+phrase in "the phrase" too, marked *auto*; a label you set replaces it (`wakesmith clips accept PROJECT
+--phrase` does the same once). Turning it on labels the clips waiting now too, not ones whose label you
+cleared by hand: those wait for you. Transcribe also listens again to unclear clips from before this
+version. Whatever the setting, a clip the model fired on is labeled "not the phrase" when Whisper,
+listening again, clearly heard no call, marked *auto* too; Transcribe (`clips transcribe`) labels clear
+clips as a sync does. *Listen* puts the most useful first: clips where Whisper and the model disagree
+(Whisper heard the phrase in a near miss, or only part of it in a wake), then those nearest the cutoff;
+a sound another device saved too comes last, since hearing the first usually settles it. *Quick check*
+plays them one at a time in that order (Y the phrase, N not the phrase, L leave out). For clips where
+Whisper heard only part of the phrase, it then listens again for the phrase itself, which tells a call
+it wrote down as "Yeah." from talk; where it is sure, the clip shows *Whisper listened: the phrase?* (or
+not the phrase), and in Quick check Enter accepts that. It is only a suggestion until you accept it
+(except the clear "not the phrase" labels described above); tried on one two-word phrase's clips a
+person had labeled, about 60% of these clips got one, and 98-99% of those agreed with the person. Each
+clip shows what the device saved it as (wake, near miss, mistake, noise) and its file
 name (the full path to the original on hover). With clips from more than one device, *Device* narrows the
 list (and Quick check) to one, and *Saved as* to one kind. *Deleted clips* lists the ones deleted, with
 the original's path and whether it was removed. The trash button (press
@@ -395,7 +437,10 @@ what it tried; the wake words page shows one row per word and folds out its vers
 word's ⋯ menu, or `wakesmith version PROJECT`) makes the next round in one step: the recipe, recordings
 and synthetic voices of the version before, its device clips plus any new ones, the newest day kept aside
 for the test, then training. After its test, the model on your devices is scored on the same held-out
-clips and Results says in one sentence whether the new version is better; a slider there turns each
+clips and Results says in one sentence whether the new version is better, and how sure that is: the
+test clips are drawn again at random 1,000 times, both models on the same draws, and the sentence says
+in what share of them the new version still comes out better. Under 80% it says the result is too close
+to call. A slider there turns each
 cutoff into calls missed and false alarms a day. The line under each word on the wake words page says
 what to do next.
 

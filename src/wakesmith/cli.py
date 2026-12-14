@@ -287,6 +287,101 @@ def combine(
 
 
 @app.command()
+def bench(
+    clips: Path = typer.Argument(
+        ...,
+        exists=True,
+        dir_okay=False,
+        readable=True,
+        help="clip list: name, path, label [, group]",
+    ),
+    models: list[str] = typer.Argument(..., help="NAME=model.tflite, one or more"),
+    baseline: str = typer.Option(..., help="the NAME every other model is matched to"),
+    cutoff: float = typer.Option(..., help="the baseline's cutoff (its live threshold)"),
+    separate: list[str] = typer.Option(
+        [],
+        help="GROUP=CUTOFF: a group matched on its own, at the baseline's cutoff for it (e.g. playing=0.75)",
+    ),
+    front: list[str] = typer.Option(
+        ["zserge"],
+        help="front end: zserge or exact (TFLite Micro's, also called tflm); repeat for both",
+    ),
+    gain: list[float] = typer.Option(
+        [0.0], help="input gain in dB (repeat, e.g. --gain 0 --gain -12)"
+    ),
+    engine: Path = typer.Option(
+        None, help="device engine binary (default: $WAKESMITH_DEVICE_ENGINE)"
+    ),
+    prime: float = typer.Option(3.0, help="seconds of lead-in the engine hears before each clip"),
+    save: Path = typer.Option(None, dir_okay=False, help="also write the tables as JSON here"),
+) -> None:
+    """Compare models with a device's own wake engine, each at the baseline's false-wake level: calls
+    caught per group at an equal number of false wakes. Scores are cached by model, clip list (and its
+    files' sizes and times), engine build, front end and gain. See bench.py and engine.py."""
+    from . import assets
+    from . import bench as b
+    from . import engine as eng
+
+    def fail(msg: str):
+        typer.echo(f"error: {msg}", err=True)
+        raise typer.Exit(1)
+
+    try:
+        exe = eng.engine_path(engine)
+        clip_list = b.load_clips(clips)
+    except ValueError as e:
+        fail(str(e))
+    files: dict[str, Path] = {}
+    for m in models:
+        name, _, path = m.partition("=")
+        if not name or not path or not Path(path).expanduser().is_file():
+            raise typer.BadParameter(f"{m!r}: want NAME=existing-model.tflite", param_hint="MODELS")
+        if name in files:
+            raise typer.BadParameter(f"{name!r} given twice", param_hint="MODELS")
+        files[name] = Path(path).expanduser()
+    if baseline not in files:
+        raise typer.BadParameter(f"{baseline!r} is not one of the models", param_hint="--baseline")
+    sep: dict[str, float] = {}
+    for s in separate:
+        g, _, t = s.partition("=")
+        try:
+            sep[g] = float(t)
+        except ValueError:
+            raise typer.BadParameter(f"{s!r}: want GROUP=CUTOFF", param_hint="--separate") from None
+    front = list(dict.fromkeys("exact" if f == "tflm" else f for f in front))  # tflm: the exact one
+    bad = [f for f in front if f not in eng.FRONTS]
+    if bad:
+        raise typer.BadParameter(f"{bad[0]!r}: zserge or exact (tflm)", param_hint="--front")
+
+    def scorer(tflite, pairs, fe, g):
+        return eng.score(exe, tflite, pairs, front=fe, gain_db=g, prime=prime)
+
+    gain = list(dict.fromkeys(gain))  # a gain given twice is scored and shown once
+    cache = assets.home() / "bench" / f"prime{prime:g}"
+    build = b.engine_id(exe)
+    out = {}
+    for fe in front:
+        for g in gain:
+            scores = {}
+            for name, f in files.items():
+                typer.echo(f"scoring {name} ({fe}, {g:g} dB)...", err=True)
+                try:
+                    scores[name] = b.cached_scores(cache, f, clip_list, fe, g, scorer, build)
+                except (RuntimeError, ValueError, OSError, ImportError) as e:
+                    fail(f"{name}: {e}")
+            r = b.compare(scores, clip_list, baseline, cutoff, sep)
+            key = f"{fe} {g:g} dB"
+            out[key] = r
+            typer.echo(b.format_table(r, key) + "\n")
+    if save:
+        try:
+            save.write_text(json.dumps(out, indent=1))
+        except OSError as e:
+            fail(f"--save: {e}")
+        typer.echo(f"saved in {save}")
+
+
+@app.command()
 def download(names: list[str] = typer.Argument(None, help="asset names (default: all)")) -> None:
     """Download training data and models (see `wakesmith doctor` for names and licenses)."""
     from . import assets
@@ -414,21 +509,40 @@ def clips_transcribe(
         "", help="torch device for Whisper (default: the first GPU, else cpu)"
     ),
 ) -> None:
-    """Whisper on every clip not transcribed yet, with a label suggestion."""
+    """Whisper on every clip not transcribed yet, with a label suggestion; then the clear ones are
+    labeled as a sync labels them (clips accept)."""
     from . import hardware, mww, project, rounds
 
+    p = project.load(project_)
     dev = device or mww.train_device(hardware.detect_safe()[0].gpus)
-    r = rounds.transcribe(project.load(project_), dev, progress=lambda i, n: typer.echo(f"{i}/{n}"))
-    typer.echo(f"{r['transcribed']} transcribed on {dev}")
+    r = rounds.transcribe(p, dev, progress=lambda i, n: typer.echo(f"{i}/{n}"))
+    auto = rounds.accept_suggestions(p)
+    typer.echo(
+        f"{r['transcribed']} transcribed, {r.get('listened', 0)} listened to again on {dev}; "
+        f"{auto} labeled by themselves"
+    )
+    if r.get("listen_error"):
+        typer.echo(f"listening again failed (tried again next time): {r['listen_error']}", err=True)
+        raise typer.Exit(1)  # a job on the page shows it failed; the transcripts are kept
 
 
 @clips_app.command("accept")
-def clips_accept(project_: str = typer.Argument(..., metavar="PROJECT")) -> None:
+def clips_accept(
+    project_: str = typer.Argument(..., metavar="PROJECT"),
+    phrase: bool = typer.Option(
+        False,
+        "--phrase",
+        help='also label clips where Whisper heard the whole phrase "the phrase" (not ones you cleared)',
+    ),
+) -> None:
     """Label the clear false alarms (Whisper heard none of the phrase's words) "not the phrase"; clips where
-    it heard the phrase wait for a person, since the TV saying it isn't a call."""
+    it heard the phrase wait for a person, since the TV saying it isn't a call, unless --phrase (or the
+    word's "Label clear calls by themselves" setting) says otherwise."""
     from . import project, rounds
 
-    typer.echo(f"{rounds.accept_suggestions(project.load(project_))} labels set")
+    p = project.load(project_)
+    kinds = ("not_wake", "wake") if phrase else None
+    typer.echo(f"{rounds.accept_suggestions(p, kinds)} labels set")
 
 
 @clips_app.command("status")

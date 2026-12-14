@@ -486,11 +486,12 @@ def create_app(token: str | None = None, listen: dict | None = None) -> FastAPI:
                     "brief": _brief(p),
                     "live": models.live(p),
                     "archived": bool((archive.info(p) or {}).get("archived")),
-                    "to_check": rounds.to_check(clips := rounds.load(p)),
+                    "to_check": rounds.to_check(clips := rounds.load(p), p),
                     "new_since": rounds.newer_than(clips, projects.created(p)),
                     "verdict": {
                         k: {
                             "better": v.get("better"),
+                            "close": v.get("close", False),
                             "sentence": v.get("sentence") or v.get("error"),
                         }
                         for k, v in verdict.load(p).items()
@@ -1065,9 +1066,16 @@ def create_app(token: str | None = None, listen: dict | None = None) -> FastAPI:
     def devices(name: str, holdout_from: str = ""):
         p = proj(name)
         meta = p.path("devices", "round.json")
+        clips = rounds.load(p)
+        for c in clips:  # Whisper's listen, as a suggestion for a person to accept with one key
+            if c["label"] is None and rounds.sounds_like(c.get("heard")):
+                c["sounds"] = rounds.sounds_like(c["heard"])
+            c["needs_person"] = rounds.needs_person(c, p)  # the Listen list, as its count
         return {
             "summary": rounds.summary(p, holdout_from or None),
-            "clips": rounds.load(p),
+            "clips": clips,
+            # the Listen list and Quick check walk the clips to hear in this order, the most useful first
+            "check_order": rounds.check_order(clips, p.microwakeword.cutoff, p),
             "applied": json.loads(meta.read_text()) if meta.exists() else None,
             "sync": _sync_info(p),
             "deleted": rounds.deleted_log(p)[:500],
@@ -1095,11 +1103,17 @@ def create_app(token: str | None = None, listen: dict | None = None) -> FastAPI:
         p.devices.since = str(body.get("since", p.devices.since)).strip()
         p.devices.on_arrival = bool(body.get("on_arrival", p.devices.on_arrival))
         p.devices.remove_originals = bool(body.get("remove_originals", p.devices.remove_originals))
+        was = p.devices.auto_label_phrase
+        p.devices.auto_label_phrase = bool(
+            body.get("auto_label_phrase", p.devices.auto_label_phrase)
+        )
         tk = str(body.get("takes", p.devices.takes))
         if tk not in takes.MODES:
             raise HTTPException(400, f"takes: one of {', '.join(takes.MODES)}")
         p.devices.takes = tk
         p.save()
+        if p.devices.auto_label_phrase and not was and rounds.load(p):
+            rounds.accept_suggestions(p)  # the clear calls already waiting, not only the next ones
         return _sync_info(p)
 
     @app.post("/api/projects/{name}/devices/sync")

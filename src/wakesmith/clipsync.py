@@ -116,15 +116,24 @@ def sync(
     with _locked(p):
         imp = rounds.import_folder(p, source, prefix, since, limit)
         # the new clips, plus any of this word an earlier, interrupted sync left untranscribed
-        todo = {
+        mine = [c for c in rounds.load(p) if str(c.get("model") or "").startswith(prefix)]
+        todo = {c["id"] for c in mine if c["text"] is None}
+        # and the unclear ones Whisper hasn't listened to again yet (a sync stopped before it did,
+        # clips from before it did): heard ones may be labeled "not the phrase" below
+        relisten = {
             c["id"]
-            for c in rounds.load(p)
-            if c["text"] is None and str(c.get("model") or "").startswith(prefix)
+            for c in mine
+            if c["label"] is None
+            and c.get("suggestion") == "unclear"
+            and "heard" not in c
+            and rounds.reachable(p, c["id"])
         }
-        dev = ""
-        if todo:
+        dev, done = "", {}
+        if todo or relisten:
             dev = pick_device(p, device)
-            rounds.transcribe(p, dev, progress=progress, ids=todo, whisper=whisper)
+            done = rounds.transcribe(
+                p, dev, progress=progress, ids=todo | relisten, whisper=whisper
+            )
         auto = rounds.accept_suggestions(p)  # clear "not the phrase": no one needs to listen
         clips = rounds.load(p)
         new = [c for c in clips if c["id"] in set(imp["ids"]) | todo]
@@ -136,7 +145,9 @@ def sync(
             "unreadable": imp.get("unreadable", 0),
             "takes": imp.get("takes", 0),
             "takes_refused": imp.get("takes_refused", 0),
-            "transcribed": len(todo),
+            "transcribed": done.get("transcribed", 0),
+            "listened": done.get("listened", 0),
+            **({"listen_error": done["listen_error"]} if done.get("listen_error") else {}),
             "left": imp["left"],
             "device": dev,
             **{
@@ -144,7 +155,7 @@ def sync(
                 for k in ("wake", "not_wake", "unclear")
             },
             "auto_labelled": auto,
-            "to_check": rounds.to_check(clips),
+            "to_check": rounds.to_check(clips, p),
             "total": len(clips),
             "at": time.time(),
             "seconds": round(time.time() - started, 1),
@@ -181,6 +192,12 @@ def describe(r: dict) -> str:
             f"; suggested: {r['wake']} the phrase, {r['not_wake']} not the phrase, "
             f"{r['unclear']} unclear (Whisper on {r['device']})"
         )
+    if r.get("listened"):
+        s += f"; Whisper listened again to {r['listened']} unclear clip(s)"
+    if r.get("listen_error"):
+        s += f"; listening again failed, tried again next time ({r['listen_error']})"
+    if r.get("auto_labelled") and (r["transcribed"] or r.get("listened")):
+        s += f"; {r['auto_labelled']} labeled by themselves"
     if r.get("takes"):
         s += f"; {r['takes']} take{'s' if r['takes'] > 1 else ''} recorded on a device (into Record here)"
     if r.get("takes_refused"):

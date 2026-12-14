@@ -107,6 +107,9 @@ def compare(p: Project, kind: str = "mww", log=print) -> dict | None:
         "best": best,
     }
     out["better"] = is_better(best, live_at)
+    out["sure"] = sure(r["pos"], r["neg"], live_pos, live_neg, live_cut)
+    # better on these clips, but not on enough of the redrawn ones to count on it
+    out["close"] = bool(out["better"] and out["sure"] and out["sure"]["better_share"] < CLOSE)
     out["sentence"] = sentence(p, out)
     _save(p, kind, out)
     return out
@@ -120,6 +123,59 @@ def is_better(best: dict | None, live: dict) -> bool:
         and best["caught"] >= live["caught"]
         and (best["caught"] > live["caught"] or best["false"] < live["false"])
     )
+
+
+RESAMPLES = 1000
+CLOSE = 0.8  # better in fewer resamples than this: too close to call
+
+
+def sure(
+    pos: dict, neg: dict, live_pos: dict, live_neg: dict, live_cut: float, n: int = RESAMPLES
+) -> dict | None:
+    """How sure the verdict is: the test clips drawn again n times at random (each clip counted 0, 1,
+    2... times, both models on the same draw), the cutoff picked again on each draw, and the share of
+    draws where the new version comes out better. With 100 test takes, a few calls apart is often luck.
+    Also the middle 90% of the difference in calls caught and false triggers (new minus live)."""
+    import numpy as np
+
+    pn = sorted(set(pos) & set(live_pos))
+    nn = sorted(set(neg) & set(live_neg))
+    if not pn:
+        return None
+    t = np.array(evaluate.THRESHOLDS)
+    p_new = (np.array([pos[k] for k in pn])[:, None] >= t).astype(np.float32)
+    n_new = (np.array([neg[k] for k in nn]).reshape(-1, 1) >= t).astype(np.float32)
+    p_live = (np.array([live_pos[k] for k in pn]) >= live_cut).astype(np.float32)
+    n_live = (np.array([live_neg[k] for k in nn]) >= live_cut).astype(np.float32)
+    rng = np.random.default_rng(0)  # the same draws every time: a verdict doesn't change on its own
+    better, dc, df = [], [], []
+    for i in range(0, n, 100):  # in batches: thousands of clips x 1,000 draws at once is a lot
+        m = min(100, n - i)
+        wp = rng.poisson(1.0, (m, len(pn))).astype(np.float32)
+        wn = rng.poisson(1.0, (m, len(nn))).astype(np.float32)
+        lc, lf = wp @ p_live, wn @ n_live
+        c, fa = wp @ p_new, wn @ n_new  # (m, cutoffs)
+        ok = fa <= lf[:, None]
+        # as _best: most caught, then fewest false, then the higher cutoff
+        key = np.where(ok, c * 1e9 - fa * 1e3 + np.arange(len(t)), -np.inf)
+        j = key.argmax(axis=1)
+        bc, bf = c[np.arange(m), j], fa[np.arange(m), j]
+        any_ok = ok.any(axis=1)
+        better += list(any_ok & (bc >= lc) & ((bc > lc) | (bf < lf)))
+        dc += list(np.where(any_ok, bc - lc, np.nan))
+        df += list(np.where(any_ok, bf - lf, np.nan))
+    dc, df = np.array(dc), np.array(df)
+
+    def mid(x):
+        x = x[~np.isnan(x)]
+        return [round(float(v), 1) for v in np.percentile(x, [5, 95])] if len(x) else None
+
+    return {
+        "resamples": n,
+        "better_share": round(float(np.mean(better)), 3),
+        "caught_diff": mid(dc),
+        "false_diff": mid(df),
+    }
 
 
 def evaluate_model(p: Project, kind: str) -> Path:
@@ -163,10 +219,22 @@ def sentence(p: Project, v: dict) -> str:
     false = f"{b['false']} false trigger{'s' if b['false'] != 1 else ''} in {v['negatives']:,} clips ({lv['title']} now: {lv['false']})"
     # its cutoff is picked on these same clips (the live model keeps its own), which flatters it a little
     note = " Its cutoff was picked on these same clips, which flatters it a little."
+    s = v.get("sure")
+    how = (
+        f" Drawing the test clips again {s['resamples']:,} times, it comes out better in"
+        f" {s['better_share']:.0%} of them"
+        if s
+        else ""
+    )
     if not v["better"]:
         why = "catches fewer" if b["caught"] < lv["caught"] else "no fewer false triggers"
-        return f"{name} {caught} with {false}: {why}, so keep {lv['title']}.{tail}{note}"
-    return f"{name} {caught} with {false}: better than what's on your devices.{tail}{note}"
+        return f"{name} {caught} with {false}: {why}, so keep {lv['title']}.{tail}{note}{how and how + '.'}"
+    if s and s["better_share"] < CLOSE:
+        return (
+            f"{name} {caught} with {false}: better on these clips, but too close to call:{how}."
+            f" More held-out clips would settle it.{tail}{note}"
+        )
+    return f"{name} {caught} with {false}: better than what's on your devices.{how and how + '.'}{tail}{note}"
 
 
 def _drop(p: Project, kind: str) -> None:

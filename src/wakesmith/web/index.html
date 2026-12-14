@@ -791,7 +791,7 @@ async function viewHome() {
     const newest = w.vs[0], live = w.vs.find(p => Object.keys(p.live || {}).length), top = Math.max(...w.vs.map(p => p.version));
     const v = Object.values(newest.verdict || {})[0], trained = newest.done.some(s => s.endsWith("-train"));
     const check = w.vs.find(p => p.to_check), from = live || newest;
-    if (live && newest !== live && v?.better) return { text: `v${newest.version} beats what's on your devices.`, act: `<a class="btn" href="#/p/${enc(newest.name)}/results">See results</a>` };
+    if (live && newest !== live && v?.better) return { text: v.close ? `v${newest.version} looks better than what's on your devices, but it's too close to call.` : `v${newest.version} beats what's on your devices.`, act: `<a class="btn" href="#/p/${enc(newest.name)}/results">See results</a>` };
     if (live && newest !== live && trained && !Object.keys(newest.brief || {}).length) return { text: `v${newest.version} is trained but not tested yet.`, act: `<button type="button" data-testv="${esc(newest.name)}">Test and compare</button>` };
     if (check) return { text: `${check.to_check} device clip${check.to_check > 1 ? "s" : ""} need a person to listen (about ${Math.max(1, Math.round(check.to_check * 5 / 60))} min with Quick check).`, act: `<a class="btn" href="#/p/${enc(check.name)}/voices" data-checkclips>Check them</a>` };
     if (from.new_since >= 30) return { text: `${from.new_since} new device clips since v${from.version} was made.`, act: `<button type="button" data-newver="${esc(from.name)}" data-top="${top}">Make v${top + 1}</button>` };
@@ -859,7 +859,7 @@ async function viewHome() {
     if (b.dataset.testv) { try { await api(`/api/projects/${enc(b.dataset.testv)}/train`, { method: "POST", body: { from: "test", to: "test", queue: true } }); watchJobs(); } catch (x) { alert(x.message); } return; }
     if (b.dataset.newver) {
       let pv; try { pv = await api(`/api/projects/${enc(b.dataset.newver)}/new-version`); } catch (x) { alert(x.message); return; }
-      const body = `v${pv.version} starts from ${pv.from}: the same recipe and recordings, its ${pv.device_clips} device clips plus any new ones from ${pv.source ? "the sync folder" : "nowhere (no sync folder set)"}. Clips where Whisper heard none of the phrase's words are labeled “not the phrase”${pv.to_check ? `; the ${pv.to_check} that need a person to listen wait for you and are left out` : ""}. The newest day of clips is kept aside for the test. Training reuses the synthetic voices (about 20-40 minutes with a GPU), then it's compared with what's on your devices. Nothing changes on your devices.`;
+      const body = `v${pv.version} starts from ${pv.from}: the same recipe and recordings, its ${pv.device_clips} device clips plus any new ones from ${pv.source ? "the sync folder" : "nowhere (no sync folder set)"}. Clips where Whisper heard none of the phrase's words are labeled “not the phrase” (where the model fired, only when Whisper, listening again, clearly hears no call)${pv.to_check ? `; the ${pv.to_check} that need a person to listen wait for you and are left out` : ""}. The newest day of clips is kept aside for the test. Training reuses the synthetic voices (about 20-40 minutes with a GPU), then it's compared with what's on your devices. Nothing changes on your devices.`;
       if (!await ask(`Make v${pv.version}?`, body, `Make v${pv.version} and train it`)) return;
       try { await api(`/api/projects/${enc(b.dataset.newver)}/new-version`, { method: "POST", body: {} }); list = await api("/api/projects"); draw(); watchJobs(); } catch (x) { alert(x.message); }
       return;
@@ -1321,7 +1321,7 @@ async function voicesTab(p, base, steps) {
       <span><b>The phrase</b> (Y): a person in the room says “${esc(p.phrase)}” as a call, your own tests included.</span>
       <span><b>Not the phrase</b> (N): “${esc(p.phrase)}” isn't said: TV, music, other talk, a cough, silence. These false alarms teach the model most.</span>
       <span><b>Leave out</b> (L): you can't tell, it's cut off, or the words are said but not as a call (the TV saying it, or someone using the words in a sentence).</span>
-      <span class="hint">Clips where Whisper heard none of the phrase's words are labeled “not the phrase” by themselves; only the rest are listed under <b>Listen</b>. Disagree with one? Change it under <b>Not the phrase</b>.</span></div></div>`;
+      <span class="hint">Clips where Whisper heard none of the phrase's words are labeled “not the phrase” by themselves (where the model fired, only when Whisper, listening again, clearly hears no call); only the rest are listed under <b>Listen</b>. Disagree with one? Change it under <b>Not the phrase</b>.</span></div></div>`;
   const loadDev = async () => {
     if (!sched) api("/api/clips-schedule").then(r => { sched = r; if (tab === "dev" && $("#syncbox")) draw(); }).catch(e => { sched = { error: e.message }; });
     try { dev = await api(base + "/devices" + (holdFrom ? `?holdout_from=${enc(holdFrom)}` : "")); } catch (e) { dev = { error: e.message }; }
@@ -1332,7 +1332,7 @@ async function voicesTab(p, base, steps) {
     if (tab === "dev") draw();
   };
   const devPick = () => {  // the chosen list, of the chosen device ("" every device)
-    const f = ({ todo: x => !x.label, unclear: x => !x.label && x.suggestion !== "not_wake",
+    const f = ({ todo: x => !x.label, unclear: x => x.needs_person ?? (!x.label && x.suggestion !== "not_wake"),
       wake: x => x.label === "wake", not_wake: x => x.label === "not_wake", all: () => true })[devShow];
     return x => f(x) && (!devFrom || x.device === devFrom) && (!devKind || (x.kind || "") === devKind);
   };
@@ -1356,16 +1356,23 @@ async function voicesTab(p, base, steps) {
       <ul class="takes">${d.map(r => `<li><span class="mono hint" style="flex:1 1 260px;overflow-wrap:anywhere">${esc(r.file || r.id)}</span>
         <span class="hint">${esc(new Date(r.deleted).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }))} · ${r.removed ? "original removed" : r.kept ? `original kept: ${esc(r.kept)}` : "original left in place"}</span></li>`).join("")}</ul></details>`;
   };
+  // the chosen list as shown: newest first, but Listen goes most useful first (check_order, rounds.py)
+  const devOrdered = () => {
+    const rows = dev.clips.filter(devPick());
+    if (devShow !== "unclear" || !dev.check_order) return rows.reverse();
+    const rank = new Map(dev.check_order.map((id, i) => [id, i]));
+    return rows.sort((a, b) => (rank.get(a.id) ?? 1e9) - (rank.get(b.id) ?? 1e9));
+  };
   const devRows = () => {
-    const c = dev.clips, pick = devPick(), models = new Set(c.map(x => x.model || "")).size;
-    const rows = c.filter(pick), shown = rows.slice(-300).reverse();
+    const c = dev.clips, models = new Set(c.map(x => x.model || "")).size;
+    const rows = devOrdered(), shown = rows.slice(0, 300);
     return `${shown.map(x => `<li><button type="button" class="round" data-dplay="${esc(x.id)}" aria-label="Play ${esc(x.id)}">${icon("play", 14)}</button>
         <span class="mono hint" style="min-width:150px">${esc(x.device)}${models > 1 && x.model ? ` · ${esc(x.model)}` : ""}${x.kind ? ` · ${esc(DEVKIND[x.kind] || x.kind)}` : ""}<br><span title="${esc(x.file || x.id)}" style="overflow-wrap:anywhere">${esc(x.id.split("/").pop())}</span><br>${esc(new Date(x.at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }))}${x.score != null ? ` · ${Number(x.score).toFixed(2)}` : ""}${x.speaker ? `<br>voice: ${esc(x.speaker)}` : ""}</span>
-        <span style="flex:1 1 220px">${x.text == null ? `<span class="hint">not transcribed</span>` : `“${esc(x.text)}”`}${x.suggestion && !x.label ? ` <span class="tag">${x.suggestion === "unclear" ? "listen: unclear" : "sounds like " + DEVLABEL[x.suggestion]}</span>` : ""}</span>
+        <span style="flex:1 1 220px">${x.text == null ? `<span class="hint">not transcribed</span>` : `“${esc(x.text)}”`}${x.auto && x.label ? ` <span class="tag" title="${x.label === "wake" ? "labeled by itself: Whisper heard the whole phrase" : "labeled by itself: Whisper, listening again, clearly heard no call"}">auto</span>` : ""}${x.suggestion && !x.label ? ` <span class="tag"${x.sounds ? ` title="Whisper listened again: a suggestion, not a label until you accept it"` : ""}>${x.sounds ? "Whisper listened: " + DEVLABEL[x.sounds] + "?" : x.suggestion === "unclear" ? "listen: unclear" : "sounds like " + DEVLABEL[x.suggestion]}</span>` : ""}</span>
         ${["wake", "not_wake", "skip"].map(k => `<button type="button" class="tag ${x.label === k ? "test" : ""}" data-dlabel="${k}" data-id="${esc(x.id)}" aria-pressed="${x.label === k}">${DEVLABEL[k]}</button>`).join("")}
         <button type="button" class="tag ${x.trim ? "test" : ""}" data-dtrim="${esc(x.id)}" aria-label="Trim ${esc(x.id)}" title="${x.trim ? `Trimmed to ${x.trim[0].toFixed(2)}-${x.trim[1].toFixed(2)} s` : "Trim: keep only part of the clip for training"}">${icon("scissors", 13)}${x.trim ? ` ${(x.trim[1] - x.trim[0]).toFixed(1)} s` : ""}</button>
         <button type="button" class="tag" data-ddel="${esc(x.id)}" aria-label="Delete ${esc(x.id)}" title="Delete: gone from here, never imported again">${icon("trash", 13)}</button></li>${trimEd?.id === x.id ? trimPane() : ""}`).join("")
-      || `<li class="hint">Nothing here.</li>`}${rows.length > shown.length ? `<li class="hint">…and ${rows.length - shown.length} older ones.</li>` : ""}`;
+      || `<li class="hint">Nothing here.</li>`}${rows.length > shown.length ? `<li class="hint">…and ${rows.length - shown.length} ${devShow === "unclear" ? "more" : "older ones"}.</li>` : ""}`;
   };
   // Trim: keep only start..end of a clip for training and the test (the clip's own file stays whole).
   const trimPane = () => {
@@ -1438,13 +1445,14 @@ async function voicesTab(p, base, steps) {
       <label class="f" for="devdir">Folder of device clips <span class="hint">any layout; a .json next to each clip with "at", "device", "model", "score" is read</span>
         <input type="text" id="devdir" placeholder="/home/you/device-clips/incoming"></label>
       <div class="row"><button type="button" id="devimport">Import new clips</button>
-        <button type="button" id="devtx" ${s.total > s.transcribed ? "" : "disabled"}>Transcribe ${s.total - s.transcribed} clips</button>
-        ${s.unlabelled > s.to_check ? `<button type="button" id="devaccept">Label the ${s.unlabelled - s.to_check} clear “not the phrase” clips</button>` : ""}<span class="hint" id="devmsg"></span></div>
-      <p class="hint" style="margin:0">${s.total} clips${s.first ? `, ${esc(new Date(s.first).toLocaleDateString())} to ${esc(new Date(s.last).toLocaleDateString())}` : ""}; ${s.transcribed} transcribed. Transcribing runs Whisper in the background. Clips where the transcript has none of the phrase's words are labeled “not the phrase” by themselves; a person listens to the rest.</p></section>
+        <button type="button" id="devtx" ${s.to_transcribe || s.to_listen ? "" : "disabled"}>${s.to_transcribe ? `Transcribe ${s.to_transcribe} clips` : `Listen again to ${s.to_listen || 0} unclear clips`}</button>
+        ${s.unlabelled > s.to_check ? `<button type="button" id="devaccept">Label the ${s.unlabelled - s.to_check} clear clips</button>` : ""}<span class="hint" id="devmsg"></span></div>
+      <p class="hint" style="margin:0">${s.total} clips${s.first ? `, ${esc(new Date(s.first).toLocaleDateString())} to ${esc(new Date(s.last).toLocaleDateString())}` : ""}; ${s.transcribed} transcribed. Transcribing runs Whisper in the background. Clips where the transcript has none of the phrase's words are labeled “not the phrase” by themselves (where the model fired, only when Whisper, listening again, clearly hears no call); a person listens to the rest.</p></section>
     <section class="panel" aria-labelledby="h-devl"><h2 id="h-devl" class="sr">Label the clips</h2>${howTo()}
       <div class="row" style="justify-content:space-between"><div role="tablist" class="seg" id="devseg">${seg.map(([k, l]) => `<button type="button" role="tab" aria-selected="${devShow === k}" data-dseg="${k}">${l}</button>`).join("")}</div>
         ${devFilter()}<button type="button" class="primary" id="quickgo" ${dev.clips.filter(devPick()).length ? "" : "disabled"}>${icon("play", 14)}Quick check, one at a time</button>
         <button type="button" id="spkgo" ${dev.clips.filter(devPick()).length ? "" : "disabled"} title="Mark whose voice each clip is, one at a time (for tools that tell voices apart; training doesn't use it)">${icon("play", 14)}Mark who's speaking</button></div>
+      ${devShow === "unclear" && s.to_check && !quick ? `<p class="hint" style="margin:0">Most useful first: clips where Whisper and the model disagree, then those nearest the cutoff. A sound another device also saved comes last, since hearing the first one usually settles it.</p>` : ""}
       ${quick ? quickPane() : `<ul class="takes" id="devlist">${devRows()}</ul>${devDeleted()}`}</section>
     <section class="panel" aria-labelledby="h-devr"><h2 id="h-devr">Use them in training</h2>
       <label class="f" for="holdfrom">Keep aside to test: clips from <span class="hint">a time (UTC); whole newest days test best, since clips of one day share voices and noise; a clip saved within a minute of a take recorded on the device goes the way that take goes</span>
@@ -1453,8 +1461,8 @@ async function voicesTab(p, base, steps) {
       <div class="row"><button type="button" class="primary" id="devapply" ${s.labels.wake + s.labels.not_wake ? "" : "disabled"}>Use the labeled clips</button><span class="hint" id="devapplied"></span></div>
       <p class="hint" style="margin:0">Then <b>Retrain from recordings</b>. Unlabeled and "leave out" clips are never used.</p></section>`;
   };
-  // Quick check: one clip at a time, played as it comes up; Y / N / L label it and go on, Space plays
-  // it again, Backspace goes back one. The list it walks is fixed when it starts.
+  // Quick check: one clip at a time, played as it comes up; Y / N / L label it and go on, Enter takes
+  // Whisper's listen (x.sounds) when it has one, Space plays it again, Backspace goes back one. The list it walks is fixed when it starts.
   const quickPane = () => {
     const ids = quick.ids, x = dev.clips.find(c => c.id === ids[quick.i]);
     if (!x) return `<div class="callout info">${icon("check", 18, 2)}<span>Done: ${ids.length} clip${ids.length > 1 ? "s" : ""} checked. <button type="button" id="quickend">Back to the list</button></span></div>`;
@@ -1464,6 +1472,7 @@ async function voicesTab(p, base, steps) {
       <div class="row" style="justify-content:space-between"><b>Clip ${quick.i + 1} of ${ids.length}</b>
         <span class="hint mono">${esc(x.device)} · ${esc(new Date(x.at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }))}${x.score != null ? ` · score ${Number(x.score).toFixed(2)}` : ""}</span></div>
       <div style="font-size:18px">${x.text == null ? `<span class="hint">not transcribed</span>` : `Whisper heard: “${esc(x.text)}”`}</div>
+      ${x.sounds && !x.label ? `<div class="callout info" id="qsounds">${icon("check", 18, 2)}<span>Whisper listened again: sounds like <b>${DEVLABEL[x.sounds]}</b>. <span class="mono">Enter</span> accepts it, or press another key if you hear otherwise.</span></div>` : ""}
       <div class="row"><button type="button" id="qplay">${icon("play", 14)}Play again <span class="mono hint">Space</span></button>
         <button type="button" id="qback" ${quick.i ? "" : "disabled"}>Back <span class="mono hint">⌫</span></button>
         <button type="button" id="qskip">Skip for now <span class="mono hint">→</span></button>
@@ -1503,8 +1512,10 @@ async function voicesTab(p, base, steps) {
     const k = quick.mode === "speaker" ? null : { y: "wake", n: "not_wake", l: "skip" }[e.key.toLowerCase()];
     const sp = quick.mode !== "speaker" ? null : /^[1-9]$/.test(e.key) ? spkNames()[+e.key - 1]
       : SPK_FIXED.find(([key]) => key.toLowerCase() === e.key.toLowerCase())?.[1];
+    const hint = quick.mode === "speaker" || e.key !== "Enter" ? null : dev.clips.find(c => c.id === quick.ids[quick.i]);
     if (sp) { e.preventDefault(); quickSpeaker(sp); }
     else if (k) { e.preventDefault(); quickLabel(k); }
+    else if (hint?.sounds && !hint.label) { e.preventDefault(); quickLabel(hint.sounds); }
     else if (e.key === " ") { e.preventDefault(); quickPlay(); }
     else if (e.key === "Backspace" && quick.i) { e.preventDefault(); quick.i--; draw(); quickPlay(); }
     else if (e.key === "ArrowRight") { e.preventDefault(); quick.i++; draw(); quickPlay(); }
@@ -1534,6 +1545,7 @@ async function voicesTab(p, base, steps) {
         <input type="text" id="syncsince" class="mono" value="${esc(y.since || "")}" placeholder="2026-10-24T18:00"></label>
       <label style="display:flex;gap:10px;align-items:center;min-height:44px;cursor:pointer"><input type="checkbox" id="syncarr" ${y.on_arrival !== false ? "checked" : ""} style="width:22px;height:22px;margin:0;accent-color:var(--orange)"><span><b>As clips arrive</b> <span class="hint">a minute after a device sends this word a clip through Device upload (while wakesmith is running)</span></span></label>
       ${y.removable ? `<label style="display:flex;gap:10px;align-items:center;min-height:44px;cursor:pointer"><input type="checkbox" id="syncrm" ${y.remove_originals ? "checked" : ""} style="width:22px;height:22px;margin:0;accent-color:var(--orange)"><span><b>Deleting a clip removes its original too</b> <span class="hint">from the Device upload folder; kept while another wake word syncing from there hasn't brought it in</span></span></label>` : ""}
+      <label style="display:flex;gap:10px;align-items:center;min-height:44px;cursor:pointer"><input type="checkbox" id="syncauto" ${y.auto_label_phrase ? "checked" : ""} style="width:22px;height:22px;margin:0;accent-color:var(--orange)"><span><b>Label clear calls by themselves</b> <span class="hint">clips where Whisper heard the whole phrase are labeled “the phrase” without a listen, marked <i>auto</i>. Turning it on labels the clips waiting now too; turning it off later leaves those labels (each can still be changed by hand). Leave it off if a TV or speaker in the house says the phrase</span></span></label>
       <label class="f" for="synctakes">Takes recorded on a device <span class="hint">a whole run at a time; a held-out run counts misses honestly, since every capture with speech is kept</span>
         <select id="synctakes">${[["alternate", "Alternate runs: first for the test, next for training, …"], ["train", "Train on every run"], ["test", "Hold every run out for the test"]].map(([v, l]) => `<option value="${v}" ${(y.takes || "alternate") === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
       <div class="row"><button type="button" id="syncsave">Save</button><button type="button" id="syncnow" ${y.source ? "" : "disabled"}>Sync now</button><span class="hint" id="syncmsg"></span></div>
@@ -1543,7 +1555,7 @@ async function voicesTab(p, base, steps) {
   };
   const syncWire = () => {
     const msg = t => { const m = $("#syncmsg"); if (m) m.textContent = t; };
-    $("#syncsave").onclick = async () => { err(); try { dev.sync = await api(base + "/devices/sync", { method: "PUT", body: { source: $("#syncsrc").value, model_prefix: $("#syncpre").value, since: $("#syncsince").value, on_arrival: $("#syncarr").checked, takes: $("#synctakes").value, ...($("#syncrm") ? { remove_originals: $("#syncrm").checked } : {}) } }); draw(); msg("saved"); } catch (e) { err(e.message); } };
+    $("#syncsave").onclick = async () => { err(); try { dev.sync = await api(base + "/devices/sync", { method: "PUT", body: { source: $("#syncsrc").value, model_prefix: $("#syncpre").value, since: $("#syncsince").value, on_arrival: $("#syncarr").checked, auto_label_phrase: $("#syncauto").checked, takes: $("#synctakes").value, ...($("#syncrm") ? { remove_originals: $("#syncrm").checked } : {}) } }); draw(); msg("saved"); } catch (e) { err(e.message); } };
     $("#syncnow").onclick = async () => { err(); try { await api(base + "/devices/sync", { method: "POST" }); msg("syncing in the background: Training shows the log; come back in a few minutes"); } catch (e) { err(e.message); } };
     const setDaily = async () => { err(); try { sched = await api("/api/clips-schedule", { method: "PUT", body: { on: $("#syncday").checked, at: $("#syncat").value.trim() } }); draw(); } catch (e) { err(e.message); $("#syncday").checked = !!sched?.installed; } };
     $("#syncday").onchange = setDaily;
@@ -1561,7 +1573,7 @@ async function voicesTab(p, base, steps) {
     const quickStart = (ids, mode) => { quick = { ids, i: 0, hash: location.hash, mode };
       window.addEventListener("hashchange", () => { document.removeEventListener("keydown", quickKey); stopClip(); quick = null; }, { once: true });
       document.removeEventListener("keydown", quickKey); document.addEventListener("keydown", quickKey); draw(); quickPlay(); };
-    $("#quickgo").onclick = () => quickStart(dev.clips.filter(devPick()).reverse().map(x => x.id), "label");
+    $("#quickgo").onclick = () => quickStart(devOrdered().map(x => x.id), "label");
     // with a suggested list (devices/speaker_order.txt, e.g. from a tool that tells voices apart): just
     // its clips not marked yet, in its order, whichever tab is open: a few dozen, not every clip.
     // Without one (or once it's done): the shown clips with no voice yet, newest first
@@ -2143,7 +2155,7 @@ function verdictPanel(p, base) {
   const el = $("#verdict"), vs = Object.values(p.verdict || {});
   const tested = Object.keys(p.results || {}).length;
   const line = v => v.error ? `<div class="callout warn">${icon("bang", 18, 2)}<span>${esc(v.error)}</span></div>`
-    : `<div class="callout ${v.better ? "info" : "warn"}">${icon(v.better ? "check" : "bang", 18, 2)}<span>${esc(v.sentence)}</span></div>`;
+    : `<div class="callout ${v.better && !v.close ? "info" : "warn"}">${icon(v.better && !v.close ? "check" : "bang", 18, 2)}<span>${esc(v.sentence)}</span></div>`;
   if (!Object.keys(p.live_version || {}).length) {
     el.innerHTML = `<h2 id="h-vd">Against what's on your devices</h2><p class="hint" style="margin:0">No version of ${esc(p.word || p.label)} is marked live yet. When a model goes on your devices, mark it <b>live</b> under Models below: every new version is then compared with it here.</p>`;
     return;
@@ -2703,7 +2715,7 @@ function viewHelp() {
       ${qa("New version", "In a wake word's ⋯ menu. It copies the version's recipe and recordings, reuses its synthetic voices, brings in the device clips that came since (the clear false alarms labeled by themselves), keeps the newest day of clips aside for the test, trains, and compares the result with what's on your devices. The version before stays as it was.")}
       ${qa("Next step", "The line under a wake word on the wake words page: the one thing worth doing next, such as checking device clips, testing a trained version, or comparing one that beats what's on your devices. No line means nothing is waiting.")}
       ${qa("Better than what's on your devices?", "After a version is tested, the model on your devices is scored on the same test clips, and Results says in one sentence how they compare. It counts as better only when it catches at least as many calls, and either catches more or false-triggers less; one that catches fewer is a trade-off, never better. Two things lean the comparison: device clips in the test were saved because the live model fired or nearly did (against it), and the new version's cutoff is picked on these same clips (for it); the sentence says both. Nothing on your devices changes until you change it.")}
-      ${qa("Device clips", "Clips your devices saved when the model fired (or nearly did). Real voices &gt; Device clips brings them in and transcribes them. Clips where Whisper heard none of the phrase's words are labeled “not the phrase” by themselves; the rest wait under Listen. Those false alarms are the best not-the-phrase clips there are.")}
+      ${qa("Device clips", "Clips your devices saved when the model fired (or nearly did). Real voices &gt; Device clips brings them in and transcribes them. Clips where Whisper heard none of the phrase's words are labeled “not the phrase” by themselves (where the model fired, only when Whisper, listening again, clearly hears no call); the rest wait under Listen. A label you clear by hand stays cleared: the clip waits for you, never labeled by itself again. Those false alarms are the best not-the-phrase clips there are.")}
       ${qa("How do I label a device clip?", "Listen to it: the transcript is only Whisper's guess. <b>The phrase</b>: a person in the room says it as a call (your tests count). <b>Not the phrase</b>: it isn't said: TV, music, other talk, a cough, silence. <b>Leave out</b>: you can't tell, it's cut off, or the words are said but not as a call (the TV saying it, or someone using the words in a sentence). Quick check plays one clip at a time: Y, N or L labels it and moves on, Space plays it again, Backspace goes back.")}
       ${qa("What a version learns from", "Real voices &gt; What it learns from lists every source: your recordings, labeled device clips and the synthetic voices, with how many clips train and how many are kept aside for the test, and plays any of them.")}
       ${qa("The cutoff in everyday terms", "On Results, a slider turns each cutoff into calls caught and missed (“misses about 1 in 7”) and, when the test has device clips with times, false alarms a day across your devices.")}

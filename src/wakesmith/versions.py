@@ -200,7 +200,12 @@ def prepare(q: Project, log=print, device: str = "auto") -> dict:
             s = clipsync.sync(q, device=device)
             out["synced"] = {k: s[k] for k in ("new", "not_wake", "wake", "unclear", "to_check")}
             log(clipsync.describe(s))
-        except (OSError, ValueError, clipsync.Busy) as e:
+        except (
+            OSError,
+            ValueError,
+            RuntimeError,
+            clipsync.Busy,
+        ) as e:  # trains on the clips it has
             out["sync_error"] = str(e)
             log(f"device clips not synced: {e}")
     out["accepted"] = rounds.accept_suggestions(q) if rounds.load(q) else 0
@@ -225,7 +230,7 @@ def preview(p: Project) -> dict:
         "from": p.title,
         "version": max((q.version for q in kin), default=0) + 1,
         "device_clips": len(clips),
-        "to_check": rounds.to_check(clips),
+        "to_check": rounds.to_check(clips, p),
         "source": p.devices.source,
         "settings": {k: v for k, v in asdict(p).items() if k in ("tts_models",)},
     }

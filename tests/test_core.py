@@ -2782,6 +2782,7 @@ def test_clip_sync_since_limit_and_project_settings(proj, tmp_path):
         "on_arrival": True,
         "takes": "alternate",
         "remove_originals": False,
+        "auto_label_phrase": False,
     }
     r = clipsync.sync(p, device="cpu", limit=2, whisper=_FakeWhisper(SAID))
     assert (r["new"], r["left"]) == (2, 1) and "1 more next time" in clipsync.describe(r)

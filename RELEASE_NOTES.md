@@ -1,74 +1,44 @@
-## What's new in 0.4.14
+## What's new in 0.4.15
 
-**German voice downloads work again.** The German voice thorsten-medium was replaced upstream on
-2026-11-09, so a new install failed its checksum. The voices and datasets wakesmith downloads from
-Hugging Face now come from a fixed version of their source, so a later change there can't break new
-installs.
+**How sure the verdict is.** After a new version's test, Results says not only whether it is better than
+the model on your devices but how sure that is: the test clips are drawn again at random 1,000 times
+(both models on the same draws, the cutoff picked again each time), and the sentence says in what share
+of the draws the new version still comes out better. Under 80% it says the result is too close to call,
+and the wake words page says so too.
 
-**A better pick among candidates.** Candidates are now compared at matched false-trigger rates (each
-at its own cutoff, for a few false-trigger budgets) instead of at one fixed cutoff, where the
-candidate that caught the least often looked best. With at least 8 held-out takes recorded on a
-device in the pick half, the pick counts the takes each candidate catches first.
+**The most useful clips first under Listen.** *Listen* and *Quick check* now start with the clips where
+Whisper and the model disagree (Whisper heard the phrase in a near miss, or only part of it in a wake),
+then those nearest the cutoff; a sound another device saved too comes last.
 
-**Combined models that more devices can run.** The combined model now averages its candidates with
-one concatenation and one fully connected layer, ops a single microWakeWord model already uses, so
-device runtimes that load only those can run it. By default it takes the kept candidate and the next
-2 best, and it is refused when it would need more than 256 operators. A combined model built
-before 0.4.14 keeps the old layout: run *Combine* (`wakesmith combine`) again and export it again for
-devices; one over 256 operators (4 or more candidates) is refused when you export it (a training
-run exports the kept candidate instead, with a warning), so combine 3.
+**Whisper listens again to unclear clips.** For a clip where Whisper heard only part of the phrase, it
+listens again for the phrase itself, which tells a call written down as "Yeah." from talk. Where it is
+sure, the clip shows *Whisper listened: the phrase?* (or not the phrase), and in Quick check Enter
+accepts it. A sync also listens again to unclear clips from before this version; on the page, *Listen
+again to N unclear clips* does it for a word without a sync folder. If listening again fails (Whisper
+can't load, out of memory), the sync goes on, says why, and tries those clips again next time.
 
-**The front end travels with the model.** The exported microWakeWord model records the front end its
-cutoff was tuned on (the project's `microwakeword.frontend`, `tflm` or `zserge`) in its metadata
-(`mww_feature_frontend`), so engines that offer both can run it where the cutoff holds. The tag
-is the front end the candidates were picked on, even if the setting changes later (for a pick
-made before 0.4.14, the current setting).
+**Fewer clips labeled "not the phrase" by mistake.** A clip the model fired on is no longer labeled "not
+the phrase" just because Whisper heard none of the words: a call is often written down as "Yeah." or
+"Okay.". It waits under *Listen*, unless Whisper, listening again, clearly hears no call; then it is
+labeled "not the phrase" and marked *auto*. This also applies to such clips still waiting from an
+earlier version. Labels already set are kept.
 
-**Device clips.** The Device clips list shows what each clip was saved as and its file name (clips the
-speech gate held back show as "held back"), and filters by kind; deleted clips are listed. A device clip
-saved within a minute of a take recorded on that device (10 s on another one) goes with that take, to
-training or to the test (it may be the same call; one between a training take and a test take is left
-out), checked again for the clips in use by every training run that includes *Your recordings* (a run
-that builds the features prepares the recordings first, features and models built from other recordings
-are built again before anything is tested, and the test never scores a model on recordings other than
-the ones it was trained beside), so the split can differ from 0.4.13's; a take run recorded at the same
-time on two devices gets one role (a take of a call another device recorded in the other role isn't
-brought in). *Use the labeled clips* is now refused while a job of that word runs (use it after the job
-ends). A word syncing from the Device upload folder can also remove a deleted clip's original. Device
-upload now accepts clips the device's speech gate held back, and room audio (up to 10 minutes a file, 2
-GB per device) kept for scoring only, never imported for training. An upload can now also get 503 (every
-slot busy for 30 s) or 408 (stalled for 60 s, or over 5 minutes): send it again. *Mark who's speaking*
-records who says each clip, one clip at a time (keys 1-9, 0, X), for tools that tell voices apart;
-training doesn't use it.
+**Label clear calls by themselves (optional, off by default).** With *Label clear calls by themselves*
+on (under Sync automatically), clips where Whisper heard the whole phrase are labeled "the phrase" without
+a listen, marked *auto*. Turning it on labels the clips waiting now too. Leave it off if a TV or speaker
+in the house says the phrase. `wakesmith clips accept PROJECT --phrase` does the same once.
 
-**Without systemd** (in a container, say), the daily sync control says so plainly and gives the cron
-line to use instead.
+**Your labels stay yours.** A label you set replaces an *auto* one. A label you clear by hand stays
+cleared: the clip waits for you and is never labeled again by itself (for labels cleared from this
+version on).
 
-**Experimental settings** (defaults unchanged): `microwakeword.positive_augmentation: clear` and
-`real.augmentation: clear`, a lighter augmentation for the wake phrase clips that trims only the quiet
-at each clip's ends; `samples.variety: wide`, slower and punctuated synthetic speech, for clips
-generated from then on (train again from *Synthetic speech* to use it on an existing word).
+**Transcribe labels the clear clips too.** `wakesmith clips transcribe` (and Transcribe on the page) now
+labels the clear clips as a sync does.
 
-Models and features built by 0.4.13 or older are built again on the first training run after updating
-that prepares *Your recordings* (a full retrain of that wake word); until then they stay as they are.
-
-To update: the Update button on the Hardware page, or by hand:
-`uv tool install --python 3.12 --force ./wakesmith-0.4.14-py3-none-any.whl`, then `wakesmith setup`.
-
-Earlier: a fair test from device takes, candidates that fire too soon passed over and training that leaves a full GPU alone in
-[0.4.13](https://github.com/HuskerMinion/wakesmith/releases/tag/v0.4.13), device clips as they arrive, sorting, deleting and trimming them, and takes recorded on
-the device in [0.4.12](https://github.com/HuskerMinion/wakesmith/releases/tag/v0.4.12),
-a training recipe that catches about twice as many real calls, recordings at any sample rate and the
-"misses hide" note in
-[0.4.11](https://github.com/HuskerMinion/wakesmith/releases/tag/v0.4.11), the device inbox in
-[0.4.10](https://github.com/HuskerMinion/wakesmith/releases/tag/v0.4.10), candidates on every GPU at once and a kept candidate that catches calls in
-[0.4.9](https://github.com/HuskerMinion/wakesmith/releases/tag/v0.4.9), the listening check, the Real voices guide and updating from the page in
-[0.4.8](https://github.com/HuskerMinion/wakesmith/releases/tag/v0.4.8), a smith at the forge while you train and `test --model` keeping the project's results in
-[0.4.7](https://github.com/HuskerMinion/wakesmith/releases/tag/v0.4.7), Macs with Apple silicon and the folder summary in
-[0.4.6](https://github.com/HuskerMinion/wakesmith/releases/tag/v0.4.6), Also written as, play buttons that show what's playing and the version's folder in
-[0.4.5](https://github.com/HuskerMinion/wakesmith/releases/tag/v0.4.5), Wake words page menu fixes in
-[0.4.4](https://github.com/HuskerMinion/wakesmith/releases/tag/v0.4.4), macOS training fixes (workers, RAM, open-file limit) in
-[0.4.3](https://github.com/HuskerMinion/wakesmith/releases/tag/v0.4.3), macOS job start and Training page fixes in
-[0.4.2](https://github.com/HuskerMinion/wakesmith/releases/tag/v0.4.2), install fixes in
-[0.4.1](https://github.com/HuskerMinion/wakesmith/releases/tag/v0.4.1), German wake words (experimental) in
-[0.4.0](https://github.com/HuskerMinion/wakesmith/releases/tag/v0.4.0).
+**`wakesmith bench`: compare models on a device's own wake engine.** If you have a device wake engine
+built as a scoring program (see the README), `wakesmith bench` scores your models with it (the device's
+own front end, smoothing and lead-in, on the zserge or exact front end, at any input gain) and compares
+them at the same false-wake count as a baseline model, such as the one on your devices: calls caught per
+group of clips, with groups such as clips recorded while something was playing matched at their own
+cutoff. wakesmith's own test stays the quick one; the bench is the check before a model goes to devices.
+No engine ships with wakesmith.

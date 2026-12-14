@@ -174,6 +174,10 @@ class Devices:
     # deleting a device clip also removes its original, when this word syncs from the Device upload
     # folder (wakesmith wrote those files; any other folder is only read) and no other word needs it
     remove_originals: bool = False
+    # clips where Whisper heard the whole phrase are labeled "the phrase" by themselves, as the clear
+    # "not the phrase" ones always are (marked "auto" so they can be found and changed). Off by
+    # default: a TV or speaker saying the phrase isn't a call, and only a person hears the difference
+    auto_label_phrase: bool = False
 
 
 @dataclass

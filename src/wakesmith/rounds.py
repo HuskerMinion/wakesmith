@@ -25,6 +25,7 @@ import csv
 import fcntl
 import functools
 import json
+import math
 import os
 import re
 import shutil
@@ -107,7 +108,16 @@ def _index_path(p: Project) -> Path:
 
 def load(p: Project) -> list[dict]:
     f = _index_path(p)
-    return json.loads(f.read_text()) if f.exists() else []
+    clips = json.loads(f.read_text()) if f.exists() else []
+    for c in clips:  # waiting since an older wakesmith: as _merge_text suggests now
+        if (
+            c.get("label") is None
+            and c.get("suggestion") == "not_wake"
+            and not c.get("person")
+            and fired(c, p.microwakeword.cutoff)
+        ):
+            c["suggestion"] = "unclear"
+    return clips
 
 
 def _save(p: Project, clips: list[dict]) -> None:
@@ -584,19 +594,189 @@ class _Whisper:
             )
         return [t.strip() for t in self.proc.batch_decode(ids, skip_special_tokens=True)]
 
+    def heard_phrase(self, paths: list[Path], forms: list[str]) -> list[float]:
+        """How sure Whisper is that each clip starts with the phrase: the log probability of its words
+        as the first words of the transcript (best of its forms, written "Hey Jarvis" and "Hey, Jarvis"),
+        0 is certain. Listens to the sound itself, so it can tell a call Whisper wrote down as "Yeah."
+        from talk that really was "yeah". Runs through transformers (faster-whisper can't score a given
+        text); with faster-whisper loaded, the transformers model is loaded once beside it."""
+        import soundfile as sf
+
+        if self.fw is not None and not hasattr(self, "model"):
+            import torch
+            from transformers import WhisperForConditionalGeneration, WhisperProcessor
+
+            name = "openai/whisper-large-v3-turbo"
+            dev = self.device if self.device.startswith("cuda") else "cpu"  # the card picked
+            self.torch = torch
+            self.dtype = torch.float16 if dev.startswith("cuda") else torch.float32
+            self.proc = WhisperProcessor.from_pretrained(name)
+            self.model = (
+                WhisperForConditionalGeneration.from_pretrained(name, torch_dtype=self.dtype)
+                .to(dev)
+                .eval()
+            )
+            self.device = dev
+        tok = self.proc.tokenizer
+        start = tok.convert_tokens_to_ids(
+            ["<|startoftranscript|>", f"<|{self.language}|>", "<|transcribe|>", "<|notimestamps|>"]
+        )
+        wanted = []
+        for f in forms:
+            w = [x.capitalize() for x in _words(f)]
+            if w:
+                wanted.append(" " + " ".join(w))
+                if len(w) > 1:
+                    wanted.append(" " + w[0] + ", " + " ".join(w[1:]))
+        wanted = [tok.encode(t, add_special_tokens=False) for t in dict.fromkeys(wanted)]
+        out = []
+        for f in paths:
+            audio = sf.read(str(f), dtype="float32")[0]
+            if audio.ndim > 1:
+                audio = audio.mean(1)
+            feats = self.proc(audio, sampling_rate=16000, return_tensors="pt").input_features
+            best, scored = -math.inf, False
+            with self.torch.inference_mode():
+                enc = self.model.model.encoder(feats.to(self.device, self.dtype)).last_hidden_state
+                for t in wanted:
+                    ids = self.torch.tensor([start + t], device=self.device)
+                    lp = self.model(encoder_outputs=(enc,), decoder_input_ids=ids).logits[0]
+                    lp = lp.float().log_softmax(-1)
+                    v = float(sum(lp[len(start) - 1 + j, t[j]] for j in range(len(t))))
+                    scored = True
+                    if math.isnan(v):  # max() would drop it
+                        best = v
+                        break
+                    best = max(best, v)
+            # nothing to listen for: None (no suggestion, not a sure "no"); NaN: nan (tried again);
+            # -inf (certainly not the phrase): a finite floor, so the index stays valid JSON
+            out.append(
+                None if not scored else math.nan if math.isnan(best) else round(max(best, -1e6), 2)
+            )
+        return out
+
+
+# Whisper listening (heard_phrase) on "unclear" clips: above SOUNDS_WAKE it suggests "the phrase", below
+# SOUNDS_NOT "not the phrase", in between it leaves the clip to a person. Set on a two-word phrase's
+# clips a person had labeled: 98-99% agreed with the person, about 60% of unclear clips got a suggestion
+# (919 older clips, then 197 newer ones labeled after the suggestions were made).
+SOUNDS_WAKE = -5.0
+SOUNDS_NOT = -20.0
+
+
+def sounds_like(heard: float | None) -> str | None:
+    if heard is None:
+        return None
+    return "wake" if heard > SOUNDS_WAKE else "not_wake" if heard < SOUNDS_NOT else None
+
+
+def _to_listen(p: Project, c: dict, ids=None) -> bool:
+    """An unlabeled "unclear" clip not listened to yet whose file is there (in `ids`, when given)."""
+    return (
+        c["label"] is None
+        and c.get("suggestion") == "unclear"
+        and "heard" not in c
+        and (ids is None or c["id"] in ids)
+        and reachable(p, c["id"])
+    )
+
+
+def reachable(p: Project, cid: str) -> bool:
+    """The clip's wav is in the inbox (not removed by hand, not an id file() refuses)."""
+    try:
+        return _addressable(cid) and file(p, cid).is_file()
+    except (ValueError, OSError):
+        return False
+
+
+def listen(p: Project, whisper, progress=None, batch: int = 8, ids=None) -> int:
+    """Whisper listens again to the unlabeled "unclear" clips not listened to yet (heard_phrase; only
+    those in `ids`, when given), and keeps the result as "heard" in each clip's entry: the Listen list
+    and Quick check show it as a suggestion a person accepts with one key. Never a label by itself. A
+    clip it can't read (damaged) keeps "heard": None, so it isn't tried again; if Whisper itself fails
+    (can't load, out of memory) the run stops and the clips stay to listen to. A
+    whisper without heard_phrase (a stand-in) does nothing."""
+    if not hasattr(whisper, "heard_phrase"):
+        return 0
+    todo = [c for c in load(p) if _to_listen(p, c, ids)]
+    bad = [c for c in todo if not _readable(file(p, c["id"]))]
+    if bad:  # damaged: kept as listened to (None), so not tried again
+        _merge_heard(p, {c["id"]: None for c in bad})
+    todo = [c for c in todo if c not in bad]
+    retried = 0  # NaN scores left to try again: not counted as listened to
+    for i in range(0, len(todo), batch):
+        group = todo[i : i + batch]
+        # a failure here (Whisper can't load, out of memory) stops the run; the clips stay to listen to
+        try:
+            got = whisper.heard_phrase([file(p, c["id"]) for c in group], p.heard_forms)
+        except Exception as e:
+            e.listened = i + len(bad) - retried  # what was kept before it failed
+            raise
+        # a NaN score (a numeric glitch) is tried again, at most NAN_TRIES times, then kept as None
+        retried += _merge_heard(p, dict(zip((c["id"] for c in group), got, strict=True)))
+        if progress:
+            progress(min(i + batch, len(todo)), len(todo))
+    return len(todo) + len(bad) - retried
+
+
+def _readable(f: Path) -> bool:
+    import soundfile as sf
+
+    try:
+        sf.info(str(f))
+        return True
+    except (OSError, RuntimeError):  # soundfile's errors are RuntimeErrors
+        return False
+
+
+NAN_TRIES = 3  # NaN scores in a row before a clip is kept as listened to (None)
+
+
+@_serial
+def _merge_heard(p: Project, heard: dict[str, float | None]) -> int:
+    """Keep what Whisper heard; returns how many clips are left to listen to again (NaN retries)."""
+    clips = load(p)
+    pending = 0
+    for c in clips:
+        if c["id"] not in heard:
+            continue
+        h = heard[c["id"]]
+        if h is not None and math.isnan(h):
+            c["nan_tries"] = c.get("nan_tries", 0) + 1
+            if c["nan_tries"] < NAN_TRIES:
+                pending += 1
+                continue
+            h = None
+        elif h is not None:  # +-inf would make the index invalid JSON (the page couldn't load it)
+            h = round(max(min(h, 0.0), -1e6), 2)
+        c["heard"] = h
+        c.pop("nan_tries", None)
+    _save(p, clips)
+    return pending
+
 
 def transcribe(
     p: Project, device: str = "cpu", progress=None, batch: int = 8, ids=None, whisper=None
 ) -> dict:
-    """Whisper on the clips not transcribed yet (only those in `ids`, when given)."""
+    """Whisper on the clips not transcribed yet (only those in `ids`, when given), then it listens again
+    to the unclear ones (listen(), the same `ids`). Listening again only adds suggestions, so when it
+    fails (Whisper can't load or runs out of memory) the result says why ("listen_error") instead of
+    failing the sync; those clips are listened to next time."""
     clips = load(p)
     todo = [
         c
         for c in clips
-        if c["text"] is None and (ids is None or c["id"] in ids) and _addressable(c["id"])
+        if c["text"] is None and (ids is None or c["id"] in ids) and reachable(p, c["id"])
     ]
-    if not todo:
+    unheard = any(_to_listen(p, c, ids) for c in clips)
+    if not todo and not unheard:
         return {"transcribed": 0}
+    if not todo:
+        try:
+            w = whisper or _Whisper(device, language=p.language)
+        except (RuntimeError, OSError, ImportError) as e:
+            return {"transcribed": 0, "listened": 0, "listen_error": str(e)[:300]}
+        return {"transcribed": 0, **_listen_again(p, w, ids)}
     w = whisper or _Whisper(device, language=p.language)
     for i in range(0, len(todo), batch):
         group = todo[i : i + batch]
@@ -607,7 +787,14 @@ def transcribe(
         _merge_text(p, heard)  # progress survives a stop
         if progress:
             progress(min(i + batch, len(todo)), len(todo))
-    return {"transcribed": len(todo)}
+    return {"transcribed": len(todo), **_listen_again(p, w, ids)}
+
+
+def _listen_again(p: Project, w, ids) -> dict:
+    try:
+        return {"listened": listen(p, w, ids=ids)}
+    except (RuntimeError, OSError, ImportError) as e:  # out of memory is a RuntimeError too
+        return {"listened": getattr(e, "listened", 0), "listen_error": str(e)[:300]}
 
 
 @_serial
@@ -619,7 +806,34 @@ def _merge_text(p: Project, heard: dict[str, str]) -> None:
         if c["id"] in heard:
             c["text"] = heard[c["id"]]
             c["suggestion"] = suggest(p.heard_forms, c["text"])
+            if c["suggestion"] == "not_wake" and fired(c, p.microwakeword.cutoff):
+                # the model fired, Whisper heard none of the words: often a call it wrote down as
+                # "Yeah." or "Okay." (most such clips people checked were calls), so not labeled by
+                # itself: Whisper listens again (listen()), and a person decides unless it clearly isn't
+                c["suggestion"] = "unclear"
     _save(p, clips)
+
+
+FIRED_KINDS = (
+    "wake",
+    "gated",
+    "mistake",
+)  # the model reached the cutoff (gated: the speech gate held it)
+NOT_FIRED_KINDS = ("nearmiss", "noise")
+
+
+def fired(c: dict, cutoff: float) -> bool:
+    """Whether the model fired on the clip: as the device saved it (a wake, a clip its speech gate held
+    back, a wake saved as a mistake; not a near miss or noise, whatever its score: the device fires on
+    the averaged score), else its score against the cutoff it was saved at (the "-cX.XX" in its name)
+    or the word's."""
+    kind = c.get("kind")
+    if kind in FIRED_KINDS:
+        return True
+    if kind in NOT_FIRED_KINDS:
+        return False
+    m = _CUT.search(c["id"])
+    return (c.get("score") or 0) >= (float(m.group(1)) if m else cutoff)
 
 
 # -- labels and the round ------------------------------------------------------------------------
@@ -634,6 +848,8 @@ def label(p: Project, labels: dict[str, str | None]) -> int:
             if v is not None and v not in LABELS:
                 raise ValueError(f"label must be one of {LABELS}")
             c["label"] = v
+            c.pop("auto", None)  # a person's label now
+            c["person"] = True  # cleared too: not labeled by itself again
             n += 1
     _save(p, clips)
     return n
@@ -680,18 +896,46 @@ def set_speakers(p: Project, speakers: dict[str, str | None]) -> int:
 
 
 @_serial
-def accept_suggestions(p: Project, kinds: tuple[str, ...] = ("not_wake",)) -> int:
-    """Take the clear suggestions as labels where none is set yet. By default only "not_wake" (Whisper
-    heard none of the phrase's words): a clip where it heard the phrase may still be the TV saying it,
-    so that one waits for a person unless asked for."""
+def accept_suggestions(p: Project, kinds: tuple[str, ...] | None = None) -> int:
+    """Take the clear suggestions as labels where none is set yet. By default "not_wake" (Whisper heard
+    none of the phrase's words), and "wake" (it heard the whole phrase) too when the word's
+    devices.auto_label_phrase is on: a clip where it heard the phrase may still be the TV saying it, so
+    otherwise that one waits for a person. A clip labeled "wake" this way is marked "auto", as is one
+    labeled "not_wake" after Whisper listened again (the model fired on it)."""
+    kinds = auto_kinds(p) if kinds is None else kinds
     clips = load(p)
     n = 0
     for c in clips:
-        if c["label"] is None and c.get("suggestion") in kinds:
-            c["label"] = c["suggestion"]
+        got = clear_label(c, p.heard_forms, kinds)
+        if got:
+            c["label"] = got
+            if got == "wake" or c.get("suggestion") == "unclear":
+                c["auto"] = True
             n += 1
     _save(p, clips)
     return n
+
+
+def auto_kinds(p: Project) -> tuple[str, ...]:
+    """The suggestions taken as labels by themselves for this word."""
+    return ("not_wake", "wake") if p.devices.auto_label_phrase else ("not_wake",)
+
+
+def clear_label(c: dict, forms: list[str], kinds: tuple[str, ...]) -> str | None:
+    """The label accept_suggestions gives an unlabeled clip, or None when a person decides (also once
+    a person cleared its label)."""
+    if c["label"] is not None or c.get("person"):
+        return None
+    if c.get("suggestion") in kinds:
+        return c["suggestion"]
+    if (
+        "not_wake" in kinds
+        and c.get("suggestion") == "unclear"
+        and sounds_like(c.get("heard")) == "not_wake"
+        and suggest(forms, c.get("text") or "") == "not_wake"
+    ):  # a fired clip with none of the words, and Whisper listening again clearly heard no call
+        return "not_wake"
+    return None
 
 
 def newer_than(clips: list[dict], t: float) -> int:
@@ -707,10 +951,70 @@ def newer_than(clips: list[dict], t: float) -> int:
     return n
 
 
-def to_check(clips: list[dict]) -> int:
-    """Clips only a person can label: unlabeled and not a clear "not the phrase" (those are labeled
-    by themselves on sync): unclear, not transcribed yet, or where Whisper heard the phrase."""
-    return sum(c["label"] is None and c.get("suggestion") != "not_wake" for c in clips)
+SAME_MOMENT = 3.0  # seconds: clips this close on different devices are one sound heard twice
+_CUT = re.compile(r"-c(\d(?:\.\d+)?)(?:\.wav)?$")
+
+
+def check_order(clips: list[dict], cutoff: float, p: Project | None = None) -> list[str]:
+    """The clips a person needs to hear (see to_check), the most useful first:
+    1. where Whisper and the model disagree: Whisper heard the phrase but the model only nearly fired
+       (a call it almost missed), or the model fired but Whisper heard only part of the phrase;
+    2. the rest Whisper heard (part of) the phrase in, then those not transcribed yet;
+    3. last, one sound heard on another device too (within a few seconds): one listen to the first
+       often settles the others.
+    Within each: the score nearest the cutoff the clip was saved at first (where the model is least
+    sure), then the newest."""
+
+    def t(c):
+        try:
+            return datetime.fromisoformat(c["at"].replace("Z", "+00:00")).timestamp()
+        except (KeyError, ValueError, AttributeError):
+            return None
+
+    todo = [c for c in clips if needs_person(c, p)]
+    seen: list[tuple[float, str]] = []  # (time, device) of the clips already queued ahead
+    ranked = []
+    for c in sorted(todo, key=lambda c: -(c.get("score") or 0)):  # the clearest of a moment leads
+        at, s = t(c), c.get("suggestion")
+        dup = at is not None and any(
+            abs(at - a) <= SAME_MOMENT and d != c.get("device") for a, d in seen
+        )
+        if at is not None:
+            seen.append((at, c.get("device")))
+        hit = fired(c, cutoff)
+        if dup:
+            tier = 3
+        elif (s == "wake" and not hit) or (s == "unclear" and hit):
+            tier = 0
+        elif s in ("wake", "unclear") or c.get("person"):  # or one a person cleared
+            tier = 1
+        else:
+            tier = 2
+        m = _CUT.search(c["id"])
+        cut = float(m.group(1)) if m else cutoff
+        near = abs((c.get("score") if c.get("score") is not None else cut) - cut)
+        ranked.append((tier, round(near, 2), -(at or 0), c["id"]))
+    return [r[-1] for r in sorted(ranked)]
+
+
+def needs_person(c: dict, p: Project | None = None) -> bool:
+    """A clip only a person can label: unlabeled and not a clear "not the phrase" (those are labeled by
+    themselves on sync): unclear, not transcribed yet, or where Whisper heard the phrase. With the word
+    (p), also not one its sync labels by itself (clear_label: a fired clip Whisper, listening again,
+    clearly heard no call in; with auto_label_phrase, the clear calls). Once a person cleared a clip's
+    label, it waits for them whatever Whisper suggested."""
+    if c["label"] is not None:
+        return False
+    if c.get("person"):
+        return True
+    if c.get("suggestion") == "not_wake":
+        return False
+    return p is None or clear_label(c, p.heard_forms, auto_kinds(p)) is None
+
+
+def to_check(clips: list[dict], p: Project | None = None) -> int:
+    """How many clips only a person can label (needs_person)."""
+    return sum(needs_person(c, p) for c in clips)
 
 
 def summary(p: Project, holdout_from: str | None = None) -> dict:
@@ -721,7 +1025,11 @@ def summary(p: Project, holdout_from: str | None = None) -> dict:
         "labels": {k: sum(c["label"] == k for c in clips) for k in LABELS},
         "unlabelled": sum(c["label"] is None for c in clips),
         "unclear": sum(c["label"] is None and c.get("suggestion") == "unclear" for c in clips),
-        "to_check": to_check(clips),
+        "to_check": to_check(clips, p),
+        # transcribed, unclear, not listened to again yet (e.g. from before 0.4.15): Transcribe does it
+        "to_listen": sum(_to_listen(p, c) for c in clips),
+        # not transcribed yet and the file there (one removed by hand can't be)
+        "to_transcribe": sum(c["text"] is None and reachable(p, c["id"]) for c in clips),
         "first": clips[0]["at"] if clips else None,
         "last": clips[-1]["at"] if clips else None,
     }
