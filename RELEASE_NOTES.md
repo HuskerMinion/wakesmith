@@ -1,3 +1,20 @@
+## What's new in 0.4.16
+
+**A second-stage verifier.** A small second model that double-checks each wake: the device runs it once
+whenever the wake word fires and stays quiet when it says no, so the wake word can listen more readily
+and still wake by mistake less. On one household's devices it let through 14 false wakes in three and a
+half days where the wake word model alone would have given 56, and no call went unanswered. Train it on
+Results with *Train a verifier* (or `wakesmith verifier PROJECT`); it needs some of your devices' own
+clips labeled under Real voices. Export puts it next to the wake word model; one built for another
+model or front end is left out, and Results says so. The device has to support it (TECHO5 is adding it). See
+[Second-stage verifier](README.md#second-stage-verifier).
+
+**A crash is no longer reported as running out of memory.** When a library inside a job crashed (a
+"double free" in TensorFlow's export, a segmentation fault), the failure page could say the system ran
+out of memory, because it read the word "killed" in a line of wakesmith's own code quoted in the log. It
+now says a library crashed. Only a "Killed" the way the shell writes it counts as the system stopping
+the job, and `std::bad_alloc` and "Cannot allocate memory" count as running out of memory.
+
 ## What's new in 0.4.15
 
 **How sure the verdict is.** After a new version's test, Results says not only whether it is better than

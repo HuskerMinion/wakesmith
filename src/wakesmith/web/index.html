@@ -2192,6 +2192,27 @@ async function everydayPanel(p, base, picks, rerender) {
   $("#edr").oninput = () => { i = +$("#edr").value; say(); $("#edmsg").textContent = ""; };
   $("#eduse").onclick = () => { picks[kind] = d.rows[i].cutoff; rerender(); $("#edmsg").textContent = "chosen: Export below writes it into the model files"; };
 }
+// the second-stage verifier (verifier.py): a small model a device runs on each wake to double-check it
+function verifierPanel(p, base) {
+  const el = $("#verif"), vf = p.verifier;
+  if (!el || !p.microwakeword.enabled) return;
+  el.hidden = false;
+  const pct = x => x == null ? "–" : `${Math.round(x * 100)}%`;
+  const state = !vf ? `<p class="hint" style="margin:0">None built yet.</p>`
+    : vf.fits ? `<p class="hint" style="margin:0">Built ${new Date(vf.built * 1000).toLocaleString()} for this model.${vf.test_phrase ? ` On your held-out recordings it let through ${pct(vf.calls_kept_at_half)} of ${vf.test_phrase} calls${vf.test_other ? ` and turned away ${pct(vf.others_rejected_at_half)} of ${vf.test_other} other sounds` : ""}.` : ""} Export puts it next to the ${vf.with === "combined" ? "combined model" : "wake word model"}${p.combined ? `; exporting the ${vf.with === "combined" ? "kept candidate" : "combined model"} instead leaves it out` : ""}.</p>`
+    : vf.problem ? `<div class="callout warn">${icon("bang", 18, 2)}<span>${esc(vf.problem)}</span></div>`
+    : `<div class="callout warn">${icon("bang", 18, 2)}<span>Built for another model (or front end) than the one Export uses now: a verifier only fits the model it was trained with, so Export leaves it out. Train it again for this one.</span></div>`;
+  el.innerHTML = `<h2 id="h-vf">Second-stage verifier</h2>
+    <p class="hint" style="margin:0">A small second model that double-checks each wake: the device runs it once whenever the wake word fires, and turns the wake away when it says no. With it the wake word can listen more readily (a lower cutoff${vf?.first_stage_cutoff ? `, ${esc(String(vf.first_stage_cutoff))} suggested` : ""}) and still wake by mistake less. It learns from your devices' own clips, so label some under Real voices first: from generated speech alone it does more harm than good. It takes 15 to 30 minutes on a GPU. The device has to support it (TECHO5 is adding it).</p>
+    ${state}
+    <div class="row"><button type="button" id="vfrun">${vf ? "Train it again" : "Train a verifier"}</button></div>`;
+  $("#vfrun").onclick = async () => {
+    $("#err").textContent = "";
+    try { await api(base + "/verifier", { method: "POST" }); location.hash = `#/p/${enc(p.name)}/train`; }
+    catch (e) { $("#err").textContent = e.message; }
+  };
+}
+
 async function resultsTab(p, base, steps) {
   const v = $("#view");
   const picks = { mww: p.microwakeword.cutoff, oww: p.openwakeword.threshold };
@@ -2203,6 +2224,7 @@ async function resultsTab(p, base, steps) {
     <section class="panel" aria-labelledby="h-cands" id="cands" hidden></section>
     <div id="results" style="display:flex;flex-direction:column;gap:22px"></div>
     <section class="panel" aria-labelledby="h-sets" id="sets" hidden></section>
+    <section class="panel" aria-labelledby="h-vf" id="verif" hidden></section>
     <section class="panel" aria-labelledby="h-adv" id="advice" hidden></section><div class="err" id="err"></div>
     <div class="cols"><section class="panel wide" aria-labelledby="h-rv"><h2 id="h-rv">Review labels</h2>
         <p class="hint" style="margin:0">Lists your recordings the model disagrees with: usually labeling mistakes. Mark what was really said, then "Retrain from recordings" on the Training page. Held-out clips are never moved.</p>
@@ -2218,6 +2240,7 @@ async function resultsTab(p, base, steps) {
     <section class="panel" aria-labelledby="h-models" id="models"></section>`;
   modelsPanel(p, base);
   verdictPanel(p, base);
+  verifierPanel(p, base);
   everydayPanel(p, base, picks, () => renderResults(p.results));
   api(base + "/candidates").then(c => {  // best of N: which microWakeWord candidate was kept, and why
     const now = c?.candidates?.length, prev = c?.previous;
@@ -2709,6 +2732,7 @@ function viewHelp() {
       ${qa("Front end", "How a device turns audio into the features a model sees. ESPHome uses the TFLite Micro front end; some custom devices use another. The export is tagged with the one its candidate was picked and its cutoff tuned on.")}
       ${qa("microWakeWord and openWakeWord", "The two model types. microWakeWord runs on small ESP32 boards (ESPHome); openWakeWord runs in Home Assistant's Wyoming add-on and on bigger devices.")}
       ${qa("Candidates", "A Standard run trains microWakeWord several times with different seeds and keeps the one that catches the most of half of your test recordings at a matched number of false triggers (each at its own cutoff, for a few false-trigger budgets: at one fixed cutoff the seed that scores lowest overall always has the fewest false triggers). The results come from the other half, which played no part in choosing. Results lists all three and says why one was kept.")}
+      ${qa("Second-stage verifier", "A small model a device runs once each time the wake word fires, to double-check it: if it says no, the device stays quiet. Because it only runs on a fire, it can look at more sound (2.1 s) than the always-on wake word model. On one house's devices it let through about a quarter of the false wakes the wake word model gave alone, at the same calls answered. It is trained from your project's clips and your devices' own labeled clips (Real voices): without those it does more harm than good. It only fits the wake word model and front end it was trained with, so train it again after every new model or front end change; Export leaves out one that no longer fits. Press Train a verifier on Results. The device has to support it; TECHO5 is adding it, on its setup page next to your own wake words.")}
       ${qa("Combined model", "One microWakeWord file that averages the candidates' scores. Seeds make different mistakes, so the average can fire less on noise without missing calls, but not every round gains: compare it with the kept candidate before choosing it. It is about three times the size and needs three times the tensor arena; it runs anywhere a single model does. Turn it on under Advanced or on the Training page, or press Combine the candidates on Results; choose it under Export. A new run keeps the previous round's candidates: Combine previous on Results averages those instead.")}
       ${qa("Do I have to open each wake word to record?", "No. Record a room makes one recording for all of them: put the phone next to the device, press Start and follow the script (room sound, three claps, then each wake word from each spot). wakesmith cuts it into takes, you check the guesses, and Send puts each take in its own wake word, with room sound and other talk as not-the-phrase clips for all of them. The claps become this house's room echoes for training.")}
       ${qa("Versions (v1, v2, …)", "Each wake word can have several versions: every round of training you try is one, numbered in the order you made them, with a short note on what it tried. The wake words page shows one row per word; the arrow folds out its versions. The version marked Live is the one on your devices. Rename the word or edit a version's note from the ⋯ menu.")}

@@ -6,7 +6,7 @@ import json
 import shutil
 from pathlib import Path
 
-from . import ensemble, models, mww
+from . import ensemble, models, mww, verifier
 from .project import Project
 
 WEBSITE = "https://github.com/HuskerMinion/wakesmith"
@@ -57,6 +57,10 @@ def export(p: Project, combined: bool | None = None) -> list[Path]:
     files: list[Path] = []
     both = use_combined(p, combined) if p.microwakeword.enabled else None
     src = ensemble.model_path(p) if both else mww.model_path(p)
+    # a verifier from an earlier export may not fit what is exported now: export_to puts back one
+    # that fits
+    for stale in p.path("export", "microwakeword").glob("*.verifier.*"):
+        stale.unlink()
     if p.microwakeword.enabled and src.exists():
         d = p.path("export", "microwakeword")
         d.mkdir(parents=True, exist_ok=True)
@@ -83,6 +87,7 @@ def export(p: Project, combined: bool | None = None) -> list[Path]:
         (d / f"{p.name}.json").write_text(json.dumps(manifest, indent=2))
         (d / "esphome.yaml").write_text(ESPHOME_SNIPPET.format(name=p.name))
         files += [d / f"{p.name}.tflite", d / f"{p.name}.json", d / "esphome.yaml"]
+        files += verifier.export_to(p, src, d / f"{p.name}.tflite", d, picked_frontend(p, both))
     oww_model = p.path("oww", "model", "model.tflite")
     if p.openwakeword.enabled and oww_model.exists():
         d = p.path("export", "openwakeword")
@@ -129,6 +134,13 @@ def picked_frontend(p: Project, combined: dict | None = None) -> str:
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
     return p.microwakeword.frontend
+
+
+def wake_model(p: Project) -> tuple[Path, str]:
+    """The microWakeWord model an export would use now (combined or kept, as the project says) and
+    the front end it was trained for."""
+    both = use_combined(p, None)
+    return (ensemble.model_path(p) if both else mww.model_path(p)), picked_frontend(p, both)
 
 
 def tag_frontend(src: Path, dst: Path, frontend: str) -> None:

@@ -30,7 +30,7 @@ What makes it different:
 > Looking for the earlier LiveKit-based recipe? It's tagged
 > [`v0.1`](https://github.com/HuskerMinion/wakesmith/tree/v0.1).
 
-**Contents:** [Quick start](#quick-start) · [How it works](#how-it-works) · [Real voices](#real-voices) · [Testing on a device's own engine](#testing-on-a-devices-own-engine) · [Where the models run](#where-the-models-run) · [Other languages](#other-languages-experimental) · [Results from one household](#results-from-one-household) · [Speed](#speed) · [Hardware](#hardware) · [Status](#status) · [Licensing](#licensing)
+**Contents:** [Quick start](#quick-start) · [How it works](#how-it-works) · [Real voices](#real-voices) · [Testing on a device's own engine](#testing-on-a-devices-own-engine) · [Second-stage verifier](#second-stage-verifier) · [Where the models run](#where-the-models-run) · [Other languages](#other-languages-experimental) · [Results from one household](#results-from-one-household) · [Speed](#speed) · [Hardware](#hardware) · [Status](#status) · [Licensing](#licensing)
 
 ## Quick start
 
@@ -481,6 +481,40 @@ The engine is run with environment variables: `VPWAKE_LIST` (a file of name TAB 
 and `VPWAKE_ID` (a folder with `<id>.json` and the model it names), `VPWAKE_HA` (`0` zserge, `1` exact),
 `VPWAKE_PRIME` (seconds of lead-in) and `VPWAKE_OUT`, the file it writes: one line per clip, name TAB
 peak score.
+
+## Second-stage verifier
+
+A wake word model listens all the time, so it has to be small, and it fires on some sounds that only
+come close. A verifier is a second small model that runs once each time the wake word fires: it looks
+at the 2.1 seconds around the fire and says yes or no, and the device stays quiet on a no. With it the
+wake word can listen more readily (a lower cutoff, so quiet calls get through to be checked) and still
+wake by mistake less. On one household's devices, over three and a half days, a verifier let through
+14 false wakes where the wake word model alone at its usual cutoff would have given 56, and no call
+went unanswered. It doesn't catch calls the wake word model misses: only a better model does that.
+
+Train it on Results with **Train a verifier**, or:
+
+```
+wakesmith verifier PROJECT
+```
+
+It takes 15 to 30 minutes on a GPU. It learns from the project's clips and, above all, your devices'
+own labeled clips (**Real voices**): it needs some of those. Trained mostly on generated speech, with
+the real clips cut down to the phrase, a verifier did worse than none in our tests. A verifier only fits
+the wake word model and front end it was trained with: train it again after every new model or front
+end change. Results says when one no longer fits, and Export leaves it out.
+
+Export puts it next to the wake word model as `<name>.verifier.tflite` and `<name>.verifier.json`.
+The device has to support it (TECHO5 is adding it). What a device does with it:
+
+- it keeps the int8 features the wake word model reads; when the model fires at feature frame N, it
+  waits for frames up to N + 10, takes the last 210 (2.1 s, oldest first), appends 33 rows of zeros and
+  runs the verifier: input int8 `[1, 243, 1, 40]`, output uint8;
+- the wake goes ahead when the output is 128 or more; on any error, or no answer in time, it goes
+  ahead anyway;
+- `verifier.json` names the exported wake word model's sha256 (`wake_model_sha256`), so a device can
+  refuse a verifier made for another model, its own sha256 (`verifier_sha256`), the front end it
+  expects, and, when one was given (`--first-stage-cutoff`), a suggested wake word cutoff.
 
 ## Where the models run
 

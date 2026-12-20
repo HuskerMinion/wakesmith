@@ -231,14 +231,31 @@ QUICK_RULES: list[tuple[re.Pattern, str, str]] = [
     ),
     (
         re.compile(
-            r"\bKilled\b|exit(?: code| status)?:? ?(?:-9|137)\b|signal 9\b|SIGKILL|"
-            r"oom-kill|Out of memory: Killed process|\bMemoryError",
-            re.IGNORECASE,
+            # "Killed" on a line of its own is the shell's report; inside a sentence (a source line
+            # in a traceback, say) it is not
+            r"(?:^|\r)\s*Killed\s*$|(?-i:\b\d+ +Killed\b)|: Killed\s*$|exit(?: code| status)?:? ?"
+            r"(?:-9|137)\b|signal 9\b|SIGKILL|oom-kill|Out of memory: Killed process|\bMemoryError|"
+            r"std::bad_alloc|Cannot allocate memory",
+            re.IGNORECASE | re.MULTILINE,
         ),
         "The system ran out of memory and stopped the job",
         (
             "Close other big programs (browsers with many tabs, a local AI model) and press Train to "
             "resume. microWakeWord training needs about 16 GB of free RAM."
+        ),
+    ),
+    (
+        re.compile(
+            r"double free|free\(\): invalid|corrupted (?:size|double-linked list)|"
+            r"Segmentation fault|\bSIGSEGV\b|\bSIGABRT\b|\(exit -(?:6|11)\)",
+            re.IGNORECASE,
+        ),
+        "A library inside the job crashed",
+        (
+            "A library the job uses (TensorFlow, most often) crashed. Press "
+            "Train to try once more; if it crashes the same way, run wakesmith doctor and report it "
+            "with the log and the versions it lists. Reinstalling wakesmith in a fresh environment "
+            "can help."
         ),
     ),
     (

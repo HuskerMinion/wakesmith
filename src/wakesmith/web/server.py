@@ -445,6 +445,7 @@ def create_app(token: str | None = None, listen: dict | None = None) -> FastAPI:
             "live": models.live(p),
             "archive": archive.info(p),
             "combined": _combined(p),
+            "verifier": _verifier(p),
             "verdict": verdict.load(p),
             "live_version": {
                 k: {"title": lv[0].title, "sha": lv[1]["sha"]}
@@ -453,6 +454,29 @@ def create_app(token: str | None = None, listen: dict | None = None) -> FastAPI:
             },
             "dir": str(p.dir),
         }
+
+    def _verifier(p: projects.Project) -> dict | None:
+        """The second-stage verifier (verifier.py), if built, and whether it fits the model Export
+        would use now."""
+        from wakesmith import export, verifier
+
+        problem = None
+        model, front, with_ = None, None, "kept"
+        if p.microwakeword.enabled:
+            try:
+                model, front = export.wake_model(p)
+                with_ = "combined" if export.use_combined(p, None) else "kept"
+            except ValueError as e:  # a combined model a device can't load: it fits nothing
+                model, front, with_, problem = None, None, "combined", str(e)
+            except OSError:  # a model file being rewritten: asked again on the next load
+                model, front = None, None
+        try:
+            st = verifier.status(p, model, front)
+        except OSError:
+            return None
+        if st:  # which model Export would put it with: the other one goes without it
+            st.update({"with": with_, "problem": problem})
+        return st
 
     def _combined(p: projects.Project) -> dict | None:
         """The combined model (ensemble.py), if built: candidates, size, arena, note."""
@@ -912,6 +936,24 @@ def create_app(token: str | None = None, listen: dict | None = None) -> FastAPI:
             return jobs.start(
                 p, args, "combine previous candidates" if prev else "combine candidates"
             )
+        except RuntimeError as e:
+            raise HTTPException(409, str(e)) from None
+
+    @app.post("/api/projects/{name}/verifier")
+    def train_verifier(name: str):
+        """Train the second-stage verifier for the model Export would use now (a job, GPU if there
+        is one)."""
+        from wakesmith import export
+
+        p = proj(name)
+        try:
+            model = export.wake_model(p)[0]
+        except ValueError as e:  # a combined model a device can't load
+            raise HTTPException(409, str(e)) from None
+        if not p.microwakeword.enabled or not model.is_file():
+            raise HTTPException(409, "train the microWakeWord model first")
+        try:
+            return jobs.start(p, ["verifier", str(p.dir)], "train a verifier")
         except RuntimeError as e:
             raise HTTPException(409, str(e)) from None
 

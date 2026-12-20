@@ -12,6 +12,7 @@ from the source folders, which live outside the project and are never touched). 
   mww/trained.previous            the model before the last retrain (kept while it's the only model,
                                   e.g. after a stopped run)
   *.tmp, *.part                   leftovers of interrupted writes (in the project folder)
+  verifier/windows.npz, *.part    what a stopped verifier training left, a day old or more
   mww/candidates/s<N>.part,       leftovers of a killed training run: a half-trained candidate, a half
   mww/trained.part,               copy of the kept one, a candidate's config and temporary files
   mww/training-s<N>*.yaml, mww/.training*.tmp
@@ -300,6 +301,18 @@ def plan(p: Project, clips: bool = False, found: dict[str, list[str]] | None = N
     for f in sorted(p.dir.iterdir()):
         if f.is_file() and not f.is_symlink() and f.suffix in (".tmp", ".part"):
             add(f.name, "leftover of an interrupted write")
+    if not training:  # a stopped verifier training leaves its examples (verifier.py removes them)
+        parts = sorted(f"verifier/{x.name}" for x in p.path("verifier").glob("*.part"))
+        for rel in ("verifier/windows.npz", *parts):
+            f = p.path(rel)
+            # a day old at least: one written now may belong to `wakesmith verifier` running from the
+            # command line, which no job records
+            try:
+                old = f.is_file() and time.time() - f.stat().st_mtime > 86400
+            except OSError:  # gone or renamed meanwhile
+                continue
+            if old:
+                add(rel, "leftover of a stopped verifier training")
     if drop_clips:
         add("clips", "your own synthetic clips (slow to make again)", "generate", "check-clips")
     st = p.state()

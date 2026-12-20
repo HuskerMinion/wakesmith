@@ -287,6 +287,58 @@ def combine(
 
 
 @app.command()
+def verifier(
+    project_: str = typer.Argument(..., metavar="PROJECT"),
+    model: Path = typer.Option(
+        None, help="the wake word model to verify (default: the one Export would use)"
+    ),
+    epochs: int = typer.Option(25, help="training epochs"),
+    seed: int = typer.Option(0, help="random seed"),
+    workers: int = typer.Option(
+        None,
+        help="processes that run the wake word model over the clips (default: by free RAM, at most 8)",
+    ),
+    device: str = typer.Option("auto", help="cuda, xpu, cpu or auto"),
+    first_stage_cutoff: float = typer.Option(
+        None, help="a wake word threshold to suggest with the verifier (written to verifier.json)"
+    ),
+) -> None:
+    """Train a second-stage verifier for a trained microWakeWord model (verifier/): it double-checks each
+    wake, so the wake word can listen more readily with fewer false wakes. Train it again whenever the
+    wake word model or its front end changes."""
+    from . import export, hardware, project
+    from . import verifier as vf
+
+    p = project.load(project_)
+    try:
+        default, frontend = export.wake_model(p)
+    except ValueError as e:  # a combined model a device can't load
+        if model is None:
+            raise typer.Exit(f"error: {e}") from None
+        default, frontend = None, export.picked_frontend(p, None)  # the given model: the kept one's
+    model = model or default
+    if workers is None:
+        workers = min(8, hardware.detect(gpu=False).workers())
+    if not model.is_file():
+        raise typer.Exit(f"error: no wake word model at {model}: train the project first")
+    try:
+        r = vf.make(
+            p,
+            model,
+            frontend,
+            epochs,
+            seed,
+            workers,
+            device,
+            first_stage_cutoff,
+            log=typer.echo,
+        )
+    except (ValueError, RuntimeError, OSError) as e:
+        raise typer.Exit(f"error: {e}") from None
+    typer.echo(f"done: {', '.join(r['files'])}")
+
+
+@app.command()
 def bench(
     clips: Path = typer.Argument(
         ...,

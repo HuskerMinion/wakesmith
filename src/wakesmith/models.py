@@ -74,7 +74,9 @@ def _model_files(export_dir: Path) -> list[tuple[str, Path]]:
     out = []
     for sub, (kind, suffix) in KINDS.items():
         d = export_dir / sub
-        out += [(kind, f) for f in sorted(d.glob(f"*{suffix}"))] if d.is_dir() else []
+        # a second-stage verifier exported next to the model (verifier.py) is not a wake word model
+        files = sorted(f for f in d.glob(f"*{suffix}") if ".verifier." not in f.name)
+        out += [(kind, f) for f in files] if d.is_dir() else []
     return out
 
 
