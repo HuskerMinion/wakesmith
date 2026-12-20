@@ -1,3 +1,17 @@
+## What's new in 0.4.17
+
+**wakesmith starts again with PyTorch 2.16.** PyTorch 2.16, released in December 2026, dropped a feature
+the built-in voice generator still used, and `wakesmith setup` installs the newest PyTorch on a Mac, on a
+computer with an Intel graphics card and wherever it picks the CPU (no supported graphics card, or
+`--cpu`), so on a new install the page (`wakesmith serve`), training, `wakesmith archive` and `storage`
+stopped as they started, with "module 'torch.jit' has no attribute 'script'", and `wakesmith version`
+made the new version but stopped before training it (delete that version on the page, in its ⋯ menu, and
+run `wakesmith version` again: training it as it is would skip the new clips and the held-out day).
+Setup, `wakesmith doctor` and the other commands still ran. Now the generator doesn't use that feature,
+and gives the same voices: in our tests on a CPU the voices came out bit for bit the same as in 0.4.16 on
+the same PyTorch, and trained models and verifiers scored the same on 2.16 as on 2.15. An NVIDIA or AMD
+install whose graphics check passed wasn't affected (one whose check failed got the CPU build, and was).
+
 ## What's new in 0.4.16
 
 **A second-stage verifier.** A small second model that double-checks each wake: the device runs it once
