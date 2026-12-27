@@ -130,11 +130,19 @@ def pick_split(p: Project) -> dict | None:
     return s if same else None
 
 
-def mww_scorer(tflite: Path, window: int = 5, frontend: str = "tflm") -> Callable[[Path], float]:
+def mww_scorer(
+    tflite: Path, window: int = 5, frontend: str = "tflm", gain_db: float = 0.0
+) -> Callable[[Path], float]:
+    """peak(clip): the model's highest score on the clip (averaged over `window` steps, as the
+    devices do), with the clip made gain_db louder (negative: quieter) first."""
     from microwakeword.inference import Model
+
+    scale = float(10 ** (gain_db / 20))
 
     def peak(path: Path) -> float:
         a = read_16k_mono(path)  # a source clip of any rate (review, zserge positives) too
+        if scale != 1.0:
+            a = np.clip(a * scale, -1.0, 1.0).astype(np.float32)
         if frontend == "zserge":
             # the device averages uint8 outputs / 255
             p = Model(str(tflite)).predict_spectrogram(devicefront.features(a))

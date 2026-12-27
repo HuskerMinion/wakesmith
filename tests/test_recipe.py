@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from wakesmith import assets, export, mww, project, verdict
+from wakesmith import assets, export, mww, pipeline, project, verdict
 
 
 @pytest.fixture
@@ -96,6 +96,47 @@ def test_augmentation_settings_and_trailing_quiet():
     from microwakeword.audio.augmentation import Augmentation
 
     Augmentation(**{**a, "background_paths": [], "impulse_paths": []})  # microWakeWord takes them
+
+
+def test_training_gain_range(proj):
+    a = mww.augmentation_settings(["/n"], ["/r"], (0.1, 0.21))
+    assert (a["min_gain_db"], a["max_gain_db"]) == (-24.0, 6.0)  # not microWakeWord's -45..0
+    a = mww.augmentation_settings(["/n"], ["/r"], (0.1, 0.21), gain=(-20.0, 3.0))
+    assert (a["min_gain_db"], a["max_gain_db"]) == (-20.0, 3.0)
+    assert mww.check_gain(proj) == (-24.0, 6.0)
+    proj.microwakeword.min_gain_db = None  # an empty min_gain_db: in project.yaml
+    with pytest.raises(ValueError, match="min_gain_db"):
+        pipeline.check_choices(proj)
+    proj.microwakeword.min_gain_db = "abc"
+    with pytest.raises(ValueError, match="min_gain_db/max_gain_db: abc/6"):
+        mww.check_gain(proj)
+    proj.microwakeword.min_gain_db, proj.microwakeword.max_gain_db = 6, -12
+    with pytest.raises(ValueError, match="min_gain_db"):
+        mww.check_gain(proj)
+    with pytest.raises(ValueError, match="min_gain_db"):
+        pipeline.check_choices(proj)
+
+
+def test_verifier_gain_follows_what_the_model_learned_at(proj):
+    import json
+
+    assert mww.trained_gain(proj) == (-24.0, 6.0)  # nothing built: the setting
+    feats = proj.path("mww", "features")
+    feats.mkdir(parents=True)
+    assert mww.trained_gain(proj) == mww.OLD_GAIN_DB  # features from before the record
+    (feats / "recipe.json").write_text(json.dumps({"speech_background": True}))
+    assert mww.trained_gain(proj) == (-45.0, 0.0)  # a record without gain_db: before 0.4.18
+    (feats / "recipe.json").write_text(json.dumps({"gain_db": [-20.0, 3.0]}))
+    assert mww.trained_gain(proj) == (-20.0, 3.0)
+    trained = proj.path("mww", "trained")
+    trained.mkdir(parents=True)
+    mww.model_path(proj).parent.mkdir(parents=True)
+    mww.model_path(proj).write_bytes(b"x")
+    assert mww.trained_gain(proj) == mww.OLD_GAIN_DB  # a model with no record of its own
+    (trained / "recipe.json").write_text(json.dumps({"gain_db": [-24.0, 6.0]}))
+    assert mww.trained_gain(proj) == (-24.0, 6.0)  # the model's record comes first
+    (trained / "recipe.json").write_text(json.dumps({"gain_db": [9, -9]}))
+    assert mww.trained_gain(proj) == mww.OLD_GAIN_DB  # an upside-down record isn't trusted
 
 
 def test_build_features_refuses_bad_trailing_and_adds_speech(proj, monkeypatch):
@@ -185,6 +226,7 @@ def test_build_features_trims_real_positives_mixed_into_the_synthetic_set(proj, 
         "speech_background": True,
         "positive_augmentation": "standard",
         "real_augmentation": "standard",
+        "gain_db": [-24.0, 6.0],
     }
 
 

@@ -307,7 +307,26 @@ def build_windows(
     from multiprocessing import get_context
 
     X, y, peak, w, test = [], [], [], [], []
-    augment = (bg_dirs, rirs, (lo, hi), p.microwakeword.positive_augmentation, p.real.augmentation)
+    from . import ensemble
+
+    combined = None
+    if Path(model_path).resolve() == ensemble.model_path(p).resolve():
+        combined = ensemble.info(p) or {}  # a combined model with no record: before 0.4.18
+    gain, setting = mww.trained_gain(p, combined), mww.check_gain(p)
+    if gain != setting:
+        log(
+            f"verifier: augmented at {gain[0]:g} to {gain[1]:g} dB, the range the wake word model "
+            f"learned at (the project now says {setting[0]:g} to {setting[1]:g}: train again from "
+            "Features to use it)"
+        )
+    augment = (
+        bg_dirs,
+        rirs,
+        (lo, hi),
+        p.microwakeword.positive_augmentation,
+        p.real.augmentation,
+        gain,
+    )
     init = (str(model_path), frontend, augment, background)
     with ProcessPoolExecutor(workers, get_context(worker_start()), _init, init) as ex:
         futs = [ex.submit(fn, args) for fn, args in tasks]

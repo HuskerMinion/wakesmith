@@ -247,3 +247,21 @@ def test_a_combined_model_without_its_combined_json_is_not_scored_on_new_recordi
     said = []
     evaluate.score_combined(proj, log=said.append)
     assert any("not scored" in m for m in said)
+
+
+def test_the_combined_model_records_the_loudness_range_its_candidates_learned_at(proj, monkeypatch):
+    from wakesmith import mww
+
+    candidates(proj)
+    fake_build(monkeypatch, [])
+    ensemble.combine(proj, log=lambda m: None)
+    info = ensemble.info(proj)
+    assert info["gain_db"] == list(mww.OLD_GAIN_DB)  # candidates from before the record
+    assert mww.trained_gain(proj, info) == mww.OLD_GAIN_DB
+    assert mww.trained_gain(proj, {}) == mww.OLD_GAIN_DB  # a combined.json from before 0.4.18
+    root = proj.path("mww", "candidates")
+    for s in root.glob("s*"):
+        (s / "recipe.json").write_text(json.dumps({"gain_db": [-24.0, 6.0]}))
+    ensemble.combine(proj, log=lambda m: None)
+    assert ensemble.info(proj)["gain_db"] == [-24.0, 6.0]
+    assert mww.trained_gain(proj, ensemble.info(proj)) == (-24.0, 6.0)

@@ -41,6 +41,9 @@ def _settings(p: Project) -> dict:
                 "speech_background",
                 "min_trailing_s",
                 "max_trailing_s",
+                "min_gain_db",
+                "max_gain_db",
+                "quiet_check",
                 "positive_augmentation",
             )
         },

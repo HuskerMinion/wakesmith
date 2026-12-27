@@ -117,6 +117,18 @@ class MicroWakeWord:
     # after the phrase ends): 0.10-0.21 fires 20-50 ms sooner than microWakeWord's 0.195-0.205
     min_trailing_s: float = 0.10
     max_trailing_s: float = 0.21
+    # loudness range of each training clip, in dB (every set but positives with "clear" augmentation,
+    # synthetic or real, which keep microWakeWord's -45 to 0).
+    # microWakeWord's -45 to 0 made most clips very quiet, so quiet room sound leaned toward the phrase
+    # (more false wakes 12 dB down); -12 to +6 went too far the other way (quiet calls missed); -24 to
+    # +6 kept calls the same at both levels
+    min_gain_db: float = -24.0
+    max_gain_db: float = 6.0
+    # best of N: also score each candidate's held-out not-the-phrase clips 12 dB quieter, and pass over
+    # (for keeping and for combining) one that wakes by mistake clearly more there than at normal level:
+    # over 1.25 times its own count and over 3 more. Runs of one recipe differ most in this
+    # (candidates.QUIET_DB, QUIET_SLACK, QUIET_MIN_EXTRA)
+    quiet_check: bool = True
     # augmentation of the synthetic positives: "standard" (as every other set: background up to 5 dB
     # louder than the phrase) or "clear" (experimental: background 5-10 dB under the phrase, more room
     # echo, less EQ and distortion, and each clip's quiet trimmed off first, so the quiet after the

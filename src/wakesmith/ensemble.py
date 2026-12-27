@@ -239,6 +239,9 @@ def combine(
             # FLEURS as background in any candidate's features (their recipe records): for the
             # combined model's license note
             "speech_background": any(_used_speech(p, c["n"], previous) for c in use),
+            # the loudness range the candidates learned at (one round's share its features): for
+            # the verifier, which trains at the range its wake word model did
+            "gain_db": list(_gain(p, use[0]["n"], previous)),
         }
         (out / "combined.json").write_text(json.dumps(meta, indent=1))
     finally:
@@ -286,6 +289,14 @@ def _used_speech(p: Project, n: int, previous: bool) -> bool:
         return bool(json.loads(f.read_text()).get("speech_background"))
     except (OSError, ValueError, AttributeError):
         return False  # a candidate from before the record: built without it
+
+
+def _gain(p: Project, n: int, previous: bool) -> tuple[float, float]:
+    try:
+        rec = json.loads((candidates_dir(p, previous) / f"s{n}" / "recipe.json").read_text())
+    except (OSError, ValueError, RecursionError):
+        rec = None  # a candidate from before the record: microWakeWord's range
+    return mww.recipe_gain(rec)
 
 
 def remove(p: Project) -> None:

@@ -160,6 +160,7 @@ def _augment(files: list[str], rounds: int) -> list[np.ndarray]:
 
 def _chunk(args: tuple[list[str], int]) -> np.ndarray:
     """CPU path: augmented clips -> features, in the worker."""
+    hardware.check_worker()
     if "fe" not in _W:  # a pool started for the GPU path, which then fell back to the CPU
         _W["fe"] = Frontend(threads=1)
     return _W["fe"].features(_augment(*args), chunk=8)
@@ -168,6 +169,7 @@ def _chunk(args: tuple[list[str], int]) -> np.ndarray:
 def _chunk_audio(args: tuple[list[str], int]) -> np.ndarray:
     """GPU path: augmented clips only, as int16 (pcm_scale's values are whole numbers: no loss, half
     the bytes through the pipe); the features are made on the GPU in the main process."""
+    hardware.check_worker()
     return np.stack(_augment(*args)).astype(np.int16)
 
 
@@ -335,13 +337,15 @@ def build_features(p: Project, workers: int, log=print, device: str = "cpu") -> 
         log("oww features: up to date (same clips, recordings and settings); kept")
         return {"skipped": "features up to date"}
     (d / "stamp.json").unlink(missing_ok=True)  # a build cut off half-way must not look current
+    hardware.require_microwakeword()
     on_gpu = device != "cpu"
     noise_dir = str(assets.fetch(assets.ASSETS["musan-noise"]))
     rirs = str(assets.fetch(assets.ASSETS["mit-rirs"]))
     # one pool for every set, started before this process opens the GPU (forking after it isn't safe)
     nproc = max(1, workers - 1) if on_gpu else workers  # on a GPU, this process feeds it
+    init = (_init_worker, noise_dir, rirs, not on_gpu)
     with get_context(hardware.worker_start()).Pool(
-        nproc, initializer=_init_worker, initargs=(noise_dir, rirs, not on_gpu)
+        nproc, initializer=hardware.guarded_init, initargs=init
     ) as pool:
         gpu = _gpu_frontend(device, log) if on_gpu else None
         log(f"oww features: frontend on {device if gpu else f'{nproc} CPU workers'}")

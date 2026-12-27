@@ -85,6 +85,16 @@ MIN_TAKES = 8
 # judged on the positives it catches at its own cutoff for each budget (its curve), not at one fixed
 # cutoff, where the quietest seed always has the fewest false triggers
 BUDGET_SHARES = (0.004, 0.01, 0.02, 0.04)
+# quiet check (microwakeword.quiet_check): each candidate's held-out negatives are scored again this
+# much quieter, at its own cutoff for each budget (from the normal-level scores). Runs of one recipe
+# differ most here: three that caught the same calls woke by mistake 77, 95 and 116 times on a house's
+# room audio 12 dB down, against 76 at normal level. At normal level a candidate has exactly its budgets'
+# false triggers; one whose quiet false triggers are above QUIET_SLACK times that (and at least
+# QUIET_MIN_EXTRA more) wakes more easily on quiet sound, and is passed over, for keeping and for
+# combining, while another is left
+QUIET_DB = -12.0
+QUIET_SLACK = 1.25
+QUIET_MIN_EXTRA = 3
 _BEST = re.compile(r"^best: step (\d+), (\S+) = ([\d.]+)", re.MULTILINE)
 
 
@@ -122,13 +132,55 @@ def _on_takes(c: dict) -> bool:
     return (c.get("takes") or {}).get("positives", 0) >= MIN_TAKES
 
 
+def quiet_false(c: dict) -> int | None:
+    """A candidate's false triggers over the budgets with its held-out negatives QUIET_DB quieter."""
+    q = c.get("quiet")
+    return sum(q["false"]) if q else None
+
+
+def quiet_limit(c: dict) -> float:
+    """The most quiet false triggers a candidate may have: its normal-level ones at the same cutoffs
+    (fewer than the budgets when scores tie at a cutoff; the budgets' sum in an older pick.json) times
+    QUIET_SLACK, and at least QUIET_MIN_EXTRA over them."""
+    q = c["quiet"]
+    normal = sum(q["normal"]) if "normal" in q else sum(q["budgets"])
+    return max(normal * QUIET_SLACK, normal + QUIET_MIN_EXTRA)
+
+
+def mark_quiet(cands: list[dict]) -> int:
+    """Set "quiet_loud" on each scored candidate that wakes clearly more on the quiet negatives than
+    at normal level (quiet_limit); the number marked. Nothing is marked with fewer than 2 scored."""
+    have = [c for c in cands if not c.get("failed") and quiet_false(c) is not None]
+    for c in cands:
+        c.pop("quiet_loud", None)
+    if len(have) < 2:
+        return 0
+    loud = [c for c in have if quiet_false(c) > quiet_limit(c)]
+    for c in loud:
+        c["quiet_loud"] = True
+    return len(loud)
+
+
 def choose(cands: list[dict], on: str = "") -> tuple[dict, str]:
     """The candidate to keep and a one-line reason. on: which held-out clips the numbers are from.
-    Candidates that fire before the wake word ends are passed over while any other is left. With
-    enough held-out device takes (every candidate's "takes"), calls caught are counted on them."""
+    Candidates that fire before the wake word ends are passed over while any other is left; then those
+    that wake by mistake clearly more on quiet audio (quiet_loud), while a calm one that fires on time
+    is left. With enough held-out device takes (every
+    candidate's "takes"), calls caught are counted on them."""
     ok = [c for c in cands if not c.get("failed")]
     if not ok:
         raise RuntimeError("every microWakeWord candidate failed to train")
+    calm = [c for c in ok if not c.get("quiet_loud")]
+    # firing early is the stronger guard: a quiet-loud candidate is only passed over while a calm one
+    # that fires on time is left, or when every one fires early anyway
+    timely_calm = any(not early(c) for c in calm) or all(early(c) for c in ok)
+    if calm and len(calm) < len(ok) and timely_calm:
+        best, why = choose(calm, on)
+        loud = len(ok) - len(calm)
+        return best, (
+            f"{why}; {loud} that woke by mistake clearly more on audio {-QUIET_DB:g} dB quieter"
+            " passed over"
+        )
     val = lambda c: c.get("validation") or 0.0
     if all("curve" in c for c in ok):
         return _choose_on_curve(ok, on, val)
@@ -172,7 +224,7 @@ def choose(cands: list[dict], on: str = "") -> tuple[dict, str]:
 
 def strength(cands: list[dict]):
     """A sort key, strongest first, on the same terms choose() uses: one that fires before the wake word
-    ends after every one that doesn't, then the matched-false-trigger curve
+    ends after every one that doesn't, then one passed over by the quiet check, then the matched-false-trigger curve
     (device takes caught when every candidate has enough), else positives caught at the cutoff, fewer
     false triggers, then the validation score. For ranking the runners-up (the combined model)."""
     val = lambda c: c.get("validation") or 0.0
@@ -181,8 +233,21 @@ def strength(cands: list[dict]):
         key = "takes" if on_takes else "caught"
         mean = lambda c: sum(c["curve"][key]) / max(1, len(c["curve"][key]))
         tk = lambda c: c["takes"]["caught"] if on_takes else c.get("caught", 0)
-        return lambda c: (early(c), -round(mean(c), 6), -tk(c), c.get("false", 0), -val(c))
-    return lambda c: (early(c), -(c.get("caught") or 0), c.get("false") or 0, -val(c))
+        return lambda c: (
+            early(c),
+            bool(c.get("quiet_loud")),
+            -round(mean(c), 6),
+            -tk(c),
+            c.get("false", 0),
+            -val(c),
+        )
+    return lambda c: (
+        early(c),
+        bool(c.get("quiet_loud")),
+        -(c.get("caught") or 0),
+        c.get("false") or 0,
+        -val(c),
+    )
 
 
 def _choose_on_curve(ok: list[dict], on: str, val) -> tuple[dict, str]:
@@ -398,6 +463,8 @@ def train(p: Project, log_file: Path, device: str | list[str], log=print) -> dic
                     halves, split_note = evaluate.split(r["pos"], r["neg"])
                     log(f"mww: candidates {split_note}")
                 c.update(scored(r, cutoff, halves, take_names))
+                if p.microwakeword.quiet_check:
+                    c["quiet"] = quiet(p, model, r, halves)
             log(
                 f"mww candidate {i}: validation {c['validation']}"
                 + (
@@ -432,6 +499,14 @@ def train(p: Project, log_file: Path, device: str | list[str], log=print) -> dic
             progress_path(p).unlink(missing_ok=True)
             progress_path(p).with_name(progress_path(p).name + ".part").unlink(missing_ok=True)
     cands.sort(key=lambda c: c["n"])
+    if any("quiet" in c for c in cands):
+        loud = mark_quiet(cands)
+        log(
+            "mww: quiet check (held-out negatives "
+            f"{-QUIET_DB:g} dB quieter, false triggers over the budgets): "
+            + ", ".join(f"s{c['n']} {quiet_false(c)}" for c in cands if "quiet" in c)
+            + (f"; {loud} passed over" if loud else "")
+        )
     try:
         best, why = choose(
             cands, "half of the held-out recordings used for choosing" if halves else ""
@@ -488,6 +563,24 @@ def _abandon(p: Project, trained: Path) -> None:
 def _takes_at(r: dict, names: set[str], cutoff: float) -> dict:
     pos = [v for n, v in r["pos"].items() if n in names]
     return {"positives": len(pos), "caught": sum(v >= cutoff for v in pos)}
+
+
+def quiet(p: Project, model: Path, r: dict, halves: dict | None) -> dict:
+    """The quiet check of one candidate: its held-out negatives that the pick sees (the pick half, or
+    all) scored again QUIET_DB quieter, and how many fire at its own cutoff for each budget, the cutoff
+    set on their normal-level scores in `r` (as curve())."""
+    part = evaluate.half(r, "pick") if halves else r
+    normal = sorted(part["neg"].values(), reverse=True)
+    budgets = sorted({max(0, round(s * len(normal))) for s in BUDGET_SHARES})
+    edge = [normal[b] if b < len(normal) else float("-inf") for b in budgets]
+    peak = evaluate.mww_scorer(model, frontend=p.microwakeword.frontend, gain_db=QUIET_DB)
+    low = [peak(p.path("real_neg", "test", n)) for n in part["neg"]]
+    return {
+        "db": QUIET_DB,
+        "budgets": budgets,
+        "normal": [sum(v > e for v in normal) for e in edge],
+        "false": [sum(v > e for v in low) for e in edge],
+    }
 
 
 def scored(r: dict, cutoff: float, halves: dict | None, take_names: set[str] | None = None) -> dict:

@@ -140,12 +140,16 @@ def impulse_paths(p: Project, rir_dir: str) -> list[str]:
     return out
 
 
+GAIN_DB = (-24.0, 6.0)  # the project's default microwakeword.min/max_gain_db
+
+
 def _init_worker(
     background: list[str],
     rir_paths: list[str],
     trailing: tuple[float, float],
     positive: str = "standard",
     real: str = "standard",
+    gain: tuple[float, float] = GAIN_DB,
 ) -> None:
     global _AUG, _AUG_CLEAR, _CLEAR, _LIMITS
     import warnings
@@ -161,7 +165,7 @@ def _init_worker(
     seed = int.from_bytes(os.urandom(4), "little")
     random.seed(seed)
     np.random.seed(seed)
-    _AUG = Augmentation(**augmentation_settings(background, rir_paths, trailing))
+    _AUG = Augmentation(**augmentation_settings(background, rir_paths, trailing, gain=gain))
     _CLEAR = frozenset(k for k, v in (("synthetic", positive), ("real", real)) if v == "clear")
     _AUG_CLEAR = (
         Augmentation(**augmentation_settings(background, rir_paths, trailing, "clear"))
@@ -170,18 +174,72 @@ def _init_worker(
     )
 
 
+def check_gain(p: Project) -> tuple[float, float]:
+    """The project's training loudness range (microwakeword.min/max_gain_db), refused when it is
+    upside down or outside -60 to +20 dB."""
+    mw = p.microwakeword
+    try:
+        lo, hi = float(mw.min_gain_db), float(mw.max_gain_db)
+    except (TypeError, ValueError):
+        lo = hi = float("nan")  # empty or not a number: refused below, by name
+    if not -60 <= lo <= hi <= 20:
+        raise ValueError(
+            f"microwakeword.min_gain_db/max_gain_db: {mw.min_gain_db}/{mw.max_gain_db} (want -60 <= min <= max <= 20 dB)"
+        )
+    return lo, hi
+
+
+OLD_GAIN_DB = (-45.0, 0.0)  # microWakeWord's own range, which features built before 0.4.18 used
+
+
+def recipe_gain(rec) -> tuple[float, float]:
+    """The loudness range a recipe.json or combined.json records ("gain_db"); microWakeWord's -45 to
+    0 dB when it has none (made before the record) or one that isn't a sane range."""
+    g = rec.get("gain_db") if isinstance(rec, dict) else None
+    try:
+        lo, hi = float(g[0]), float(g[1])
+    except (TypeError, ValueError, IndexError, KeyError):
+        return OLD_GAIN_DB
+    return (lo, hi) if -60 <= lo <= hi <= 20 else OLD_GAIN_DB
+
+
+def trained_gain(p: Project, combined: dict | None = None) -> tuple[float, float]:
+    """The loudness range the project's model learned at: a combined model's own record (combined:
+    its combined.json), else recorded with the model (mww/trained/recipe.json), else with the features
+    (mww/features/recipe.json, then mww/recipe.json). A model or features from before the record have
+    none and used microWakeWord's -45 to 0 dB; with nothing built yet, the setting. The verifier trains
+    at this range, so it hears what the model did."""
+    if combined is not None:
+        return recipe_gain(combined)
+    record = p.path("mww", "trained", "recipe.json")
+    if model_path(p).exists() and not record.is_file():
+        return OLD_GAIN_DB
+    for f in (record, p.path("mww", "features", "recipe.json"), p.path("mww", "recipe.json")):
+        try:
+            rec = json.loads(f.read_text())
+        except (OSError, ValueError, RecursionError):
+            continue
+        return recipe_gain(rec)
+    built = p.path("mww", "features").is_dir() or p.path("mww", "trained").is_dir()
+    return OLD_GAIN_DB if built else check_gain(p)
+
+
 def augmentation_settings(
     background: list[str],
     rir_paths: list[str],
     trailing: tuple[float, float],
     kind: str = "standard",
+    gain: tuple[float, float] = GAIN_DB,
 ) -> dict:
     """microWakeWord Augmentation's arguments: its basic_training_notebook's settings with Wake Word
     Studio's changes, which held up best on real calls: a little more EQ, pitch and color noise, a
     gain sweep inside some clips (GainTransition), background up to 15 dB under the clip (10 before),
-    and the quiet after the phrase from the project (microwakeword.min/max_trailing_s). kind "clear"
-    (synthetic positives, microwakeword.positive_augmentation): background 5-10 dB under the phrase,
-    room echo on 70% of clips, less EQ, distortion and color noise, no gain sweep."""
+    and the quiet after the phrase from the project (microwakeword.min/max_trailing_s), and each clip's
+    loudness from gain (microwakeword.min/max_gain_db; microWakeWord's own -45 to 0 dB taught quiet
+    sound to lean toward the phrase). kind "clear" (positives, synthetic with
+    microwakeword.positive_augmentation or real with real.augmentation): background 5-10 dB under the
+    phrase, room echo on 70% of clips, less EQ, distortion and color noise, no gain sweep, and
+    microWakeWord's own loudness range (gain is not used)."""
     if kind == "clear":
         return {
             "augmentation_duration_s": 3.2,
@@ -221,6 +279,8 @@ def augmentation_settings(
         "background_paths": list(background),
         "background_min_snr_db": -5,
         "background_max_snr_db": 15,
+        "min_gain_db": gain[0],
+        "max_gain_db": gain[1],
         "min_jitter_s": trailing[0],
         "max_jitter_s": trailing[1],
     }
@@ -288,6 +348,9 @@ def end_at_pause(a: np.ndarray, rng: np.random.Generator | None = None) -> np.nd
 
 
 def _shard(args) -> int:
+    from .hardware import check_worker
+
+    check_worker()
     _set, _split, files, repeat, slide, out, trim = args  # trim: the real clips, quiet cut out
     # "clear" positives: their own augmentation, every synthetic positive's quiet before and after cut
     # first (real ones are trimmed as set by real.trim_silence)
@@ -333,6 +396,9 @@ def _shard(args) -> int:
 
 
 def build_features(p: Project, workers: int, log=print) -> None:
+    from .hardware import require_microwakeword
+
+    require_microwakeword()
     out_root = p.path("mww", "features")
     shutil.rmtree(out_root, ignore_errors=True)
     lo, hi = p.microwakeword.min_trailing_s, p.microwakeword.max_trailing_s
@@ -340,6 +406,7 @@ def build_features(p: Project, workers: int, log=print) -> None:
         raise ValueError(
             f"microwakeword.min_trailing_s/max_trailing_s: {lo}/{hi} (want 0 <= min <= max <= 1 s)"
         )
+    gain = check_gain(p)
     background = [str(assets.fetch(assets.ASSETS["musan-noise"]))]
     speech = p.microwakeword.speech_background
     if speech:
@@ -376,6 +443,7 @@ def build_features(p: Project, workers: int, log=print) -> None:
             "speech_background": speech,
             "positive_augmentation": positive,
             "real_augmentation": real_aug,
+            "gain_db": list(gain),
         }
     )
     p.path("mww", "recipe.json").write_text(record)
@@ -391,11 +459,10 @@ def build_features(p: Project, workers: int, log=print) -> None:
         log(f"mww features {set_name}/{split}: {len(files)} clips x{repeat}, {n} shards")
     from tqdm import tqdm
 
-    from .hardware import worker_start
+    from .hardware import guarded_init, worker_start
 
-    with get_context(worker_start()).Pool(
-        workers, initializer=_init_worker, initargs=(background, rirs, (lo, hi), positive, real_aug)
-    ) as pool:
+    init = (_init_worker, background, rirs, (lo, hi), positive, real_aug, gain)
+    with get_context(worker_start()).Pool(workers, initializer=guarded_init, initargs=init) as pool:
         for _ in tqdm(pool.imap_unordered(_shard, tasks), total=len(tasks), desc="mww features"):
             pass
 

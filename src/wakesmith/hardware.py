@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 
 LOW_DISK_GB = 40  # a full run (clips, augmented features, models) needs about this much
 LOW_RAM_GB = (
@@ -28,6 +29,37 @@ def worker_start() -> str:
     if forced in ("fork", "spawn"):
         return forced
     return "spawn" if sys.platform == "darwin" else "fork"
+
+
+def require_microwakeword() -> None:
+    """Before a feature pool starts: its workers import microWakeWord, and a multiprocessing pool whose
+    workers die on start replaces them forever, and the caller never hears of it."""
+    try:
+        import microwakeword.audio.augmentation  # noqa: F401
+    except ImportError as e:
+        raise RuntimeError(
+            f"microWakeWord doesn't import ({e}): run `wakesmith setup` again"
+        ) from e
+
+
+_INIT_ERROR: Exception | None = None
+
+
+def guarded_init(init, *args) -> None:
+    """A pool initializer that keeps its error for the first task (check_worker) instead of dying:
+    multiprocessing.Pool would start a new worker, which dies too, without end."""
+    global _INIT_ERROR
+    try:
+        init(*args)
+    except Exception as e:  # noqa: BLE001 - raised again by check_worker, in the parent
+        _INIT_ERROR = e
+
+
+def check_worker() -> None:
+    """In a pool task: raise the error the worker's initializer hit, so the pool's caller sees it."""
+    if _INIT_ERROR is not None:
+        e = _INIT_ERROR
+        raise RuntimeError(f"a feature worker didn't start: {type(e).__name__}: {e}")
 
 
 def tensorflow_on_cpu():
@@ -172,7 +204,12 @@ def _openvino_gpu() -> bool:
 
 
 def disk_free_gb(path: str) -> float:
-    return round(shutil.disk_usage(path).free / 2**30, 1)
+    """Free space on the disk the folder is on, or will be made on: before setup the data folder (on a
+    new Mac even ~/.local/share) doesn't exist yet, so the nearest folder that does is measured."""
+    where = Path(path).absolute()
+    while not where.exists() and where != where.parent:
+        where = where.parent
+    return round(shutil.disk_usage(where).free / 2**30, 1)
 
 
 def ram_warning(hw: Hardware) -> str:

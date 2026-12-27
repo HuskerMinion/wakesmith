@@ -1,3 +1,37 @@
+## What's new in 0.4.18
+
+### Fewer false wakes on quiet audio
+
+wakesmith now trains each clip at a loudness between -24 and +6 dB. Before, it used microWakeWord's
+range of -45 to 0 dB. That made most training clips very quiet, so models learned that quiet sound
+leans toward the wake word.
+
+In one house's tests, three models trained the old way woke by mistake 96–135 times on audio played
+12 dB quieter, against 76 at normal level. Trained the new way, they woke by mistake 77–116 times, and
+they caught as many quiet calls as normal ones. At normal level they caught 196–200 of 242 calls,
+against 184–190 before.
+
+You can change the range with `min_gain_db` and `max_gain_db` under `microwakeword:`. A wake word gets
+the new range the next time it trains from *Features*.
+Until then, a verifier keeps training at the range its wake word model learned at, and says so.
+
+### A quiet check when picking candidates
+
+When you hold out clips, wakesmith now also scores each candidate on the held-out clips 12 dB quieter.
+It passes over a candidate that wakes by mistake clearly more there, about 25% more than at normal
+level. Turn it off with `quiet_check: false` under `microwakeword:`. It is a guard: in our tests the
+combined models came out about the same with or without it.
+
+### Fixes
+
+- A feature build now stops with a clear message when microWakeWord isn't installed. Before, it hung.
+- `wakesmith doctor` and `wakesmith serve` now report free disk space before setup has made the data
+  folder. They measure the nearest folder that exists.
+
+### Docs
+
+The README and the other docs are rewritten to be shorter and easier to read.
+
 ## What's new in 0.4.17
 
 **wakesmith starts again with PyTorch 2.16.** PyTorch 2.16, released in December 2026, dropped a feature

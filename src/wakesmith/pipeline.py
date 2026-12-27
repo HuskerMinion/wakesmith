@@ -127,6 +127,10 @@ def check_choices(p: Project) -> None:
         )
         if value not in ok
     ]
+    try:
+        mww.check_gain(p)
+    except ValueError as e:
+        bad.append(str(e))
     if bad:
         raise ValueError(f"{p.name}/project.yaml: " + "; ".join(bad))
 

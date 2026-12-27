@@ -2461,7 +2461,7 @@ def _two_candidates(proj, monkeypatch, pos, neg, scores):
 
     monkeypatch.setattr(mww, "train", train)
 
-    def scorer(tflite, window=5, frontend="tflm"):
+    def scorer(tflite, window=5, frontend="tflm", gain_db=0.0):
         table = scores[tflite.read_text()]
         return lambda f: table.get(f.name, 0.0)
 

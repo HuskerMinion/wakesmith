@@ -8,7 +8,7 @@
 
 ## Checklist
 
-- [ ] `uv run --no-sync pytest -q` passes, and `ruff check src tests` / `ruff format --check src tests` are clean (see CONTRIBUTING.md)
+- [ ] `uv run --no-sync pytest -q` passes, and `ruff check src tests` and `ruff format --check src tests` are clean (see CONTRIBUTING.md)
 - [ ] Nothing personal in the diff or messages: no recordings, LAN addresses, hostnames, local paths or tokens
 - [ ] No AI attribution lines in commits or this description
 - [ ] US English spelling

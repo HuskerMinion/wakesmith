@@ -81,3 +81,78 @@ def test_scored_has_a_curve_on_the_pick_half_only():
     assert "curve" not in s["report"] and "curve" not in s["full"]
     whole = candidates.scored({"pos": pos, "neg": neg}, 0.5, None)
     assert whole["curve"] == candidates.curve(list(pos.values()), list(neg.values()))
+
+
+def _q(n, curve, quiet, **kw):
+    return _c(n, curve, quiet={"db": -12.0, "budgets": [2, 5, 10, 20], "false": quiet}, **kw)
+
+
+def test_quiet_check_marks_candidates_clearly_louder_on_quiet_audio():
+    # each has 2+5+10+20 = 37 false triggers at normal level: limit 1.25 x 37 = 46.25
+    cands = [_q(1, [50, 52, 55, 58], [4, 8, 14, 26]), _q(2, [48, 50, 53, 56], [1, 3, 6, 12]),
+             _q(3, [45, 48, 50, 54], [2, 6, 12, 26]), {"n": 4, "failed": "x"}]  # fmt: skip
+    assert candidates.mark_quiet(cands) == 1  # s1: 52; s3: 46 is within; s2 far below is no reason
+    assert [c.get("quiet_loud", False) for c in cands] == [True, False, False, False]
+    best, why = candidates.choose(cands)
+    assert best["n"] == 2
+    assert why.endswith("; 1 that woke by mistake clearly more on audio 12 dB quieter passed over")
+    rank = sorted([c for c in cands if "curve" in c], key=candidates.strength(cands[:3]))
+    assert [c["n"] for c in rank] == [2, 3, 1]  # combining takes the loud one last
+
+
+def test_firing_early_outranks_the_quiet_check_in_pick_and_ranking():
+    # s1 wakes clearly more on quiet audio but fires on time; s2 is calm but fires early
+    loud = {**_q(1, [60, 62, 65, 68], [9, 9, 9, 9]), "quiet_loud": True}
+    calm_early = {**_q(2, [40, 42, 45, 48], [1, 1, 1, 1]), "fires_ms": candidates.EARLY_MS - 50}
+    cands = [loud, calm_early]
+    assert candidates.choose(cands)[0]["n"] == 1
+    assert [c["n"] for c in sorted(cands, key=candidates.strength(cands))] == [1, 2]
+    calm = _q(3, [30, 32, 35, 38], [1, 1, 1, 1])  # a calm one on time: the loud one goes
+    cands = [loud, calm_early, calm]
+    assert candidates.choose(cands)[0]["n"] == 3
+    assert [c["n"] for c in sorted(cands, key=candidates.strength(cands))] == [3, 1, 2]
+    both_early = [{**loud, "fires_ms": -10.0}, calm_early]  # all early: the quiet check decides
+    assert candidates.choose(both_early)[0]["n"] == 2
+    assert [c["n"] for c in sorted(both_early, key=candidates.strength(both_early))] == [2, 1]
+
+
+def test_quiet_limit_uses_the_real_normal_level_count_when_scores_tie():
+    # budgets 1+2+5+10 = 18, but ties at 0 leave only 1+2+3+3 = 9 over those cutoffs
+    c = {"quiet": {"budgets": [1, 2, 5, 10], "normal": [1, 2, 3, 3], "false": [1, 2, 8, 8]}}
+    assert candidates.quiet_limit(c) == 12 and candidates.quiet_false(c) > 12
+    old = {"quiet": {"budgets": [1, 2, 5, 10], "false": [1, 2, 8, 8]}}  # older pick.json
+    assert candidates.quiet_limit(old) == 22.5
+
+
+def test_quiet_check_needs_a_clear_gap_and_never_leaves_nothing():
+    small = [{**_q(1, [50, 52, 55, 58], [1, 1, 2, 3]), "quiet": {"budgets": [0, 1, 1, 2], "false": [1, 1, 2, 3]}},
+             {**_q(2, [40, 42, 45, 48], [0, 0, 1, 1]), "quiet": {"budgets": [0, 1, 1, 2], "false": [0, 0, 1, 1]}}]  # fmt: skip
+    assert candidates.mark_quiet(small) == 0  # 7 vs 4 at normal level: within the 3 extra
+    one = [_q(1, [50, 52, 55, 58], [9, 9, 9, 9])]
+    assert candidates.mark_quiet(one) == 0
+    loud = [{**c, "quiet_loud": True} for c in small]
+    assert candidates.choose(loud)[0]["n"] == 1  # all marked: chosen as without the check
+    assert candidates.mark_quiet([_c(1, [1, 1, 1, 1]), _c(2, [1, 1, 1, 1])]) == 0  # not scored
+
+
+def test_quiet_counts_pick_half_negatives_at_the_normal_level_cutoffs(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    proj = SimpleNamespace(
+        microwakeword=SimpleNamespace(frontend="zserge"), path=lambda *a: tmp_path.joinpath(*a)
+    )
+    names = [f"n{i}.wav" for i in range(500)]
+    r = {"pos": {"p.wav": 0.9}, "neg": {n: i / 1000 for i, n in enumerate(names)}}
+    got = {}
+
+    def scorer(model, frontend="tflm", gain_db=0.0):
+        got.update(frontend=frontend, gain_db=gain_db)
+        return lambda path: r["neg"][path.name] + 0.004  # quieter audio scores a little higher
+
+    monkeypatch.setattr(evaluate, "mww_scorer", scorer)
+    q = candidates.quiet(proj, proj.path("m.tflite"), r, None)
+    assert got == {"frontend": proj.microwakeword.frontend, "gain_db": -12.0}
+    assert q["budgets"] == [2, 5, 10, 20]
+    # cutoffs over the 3rd/6th/11th/21st highest normal score; each quiet score is 4 steps higher
+    assert q["false"] == [6, 9, 14, 24]
+    assert q["normal"] == [2, 5, 10, 20]  # no ties: the normal-level count is the budget
