@@ -1,8 +1,8 @@
 # What it takes to make a good wake word
 
-About 200 real calls gets a usable wake word, and about 800 gets close to the best. This guide says what to expect before you start: what to record, how much, and how long each step takes.
-The numbers come from tests on one household's own wake word, rebuilt from scratch many times with
-different amounts of recordings.
+About 200 real calls gets a usable wake word, and about 800 gets close to the best. This guide says
+what to record, how much, and how long each step takes. The numbers come from tests on one household's
+own wake word, rebuilt from scratch many times with different amounts of recordings.
 
 ## The short version
 
@@ -114,10 +114,9 @@ newest two weeks.
 
 ## How good can it get?
 
-Our household's live word was trained on about 2,000 labeled calls over two months, plus extra steps
-that stock wakesmith doesn't have. The path above, with about 1,650 calls trained on and two weeks
-held out, matched it. We compared at the same number of false wakes, on calls from the weeks after
-training:
+The path above matched our household's live word. That word was trained on about 2,000 labeled calls
+over two months. The path above trained on about 1,650 calls, with two weeks held out. We compared at
+the same number of false wakes, on calls from the weeks after training:
 
 | | Calls caught of 490 | Same, 12 dB quieter |
 |---|---|---|
