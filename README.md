@@ -15,6 +15,9 @@ locally, from a web page or the command line.
 wakesmith is free for noncommercial use under the [PolyForm Noncommercial License](#licensing). Use
 it, change it and share it, as long as no one makes money from it.
 
+New to wake words? Start with [What it takes to make a good wake word](docs/making-a-good-wake-word.md).
+It says what to record, how much, and how long each step takes.
+
 What makes it different:
 
 - Real voices are easy to add. Record takes in the browser, near, far, quiet or with the TV on, with
