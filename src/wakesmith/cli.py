@@ -856,12 +856,17 @@ def _ui_token(secrets) -> str:
 
 @app.command()
 def serve(
-    host: str = typer.Option("127.0.0.1", help="0.0.0.0 to use it from other devices on your LAN"),
-    port: int = typer.Option(8765),
+    host: str = typer.Option(
+        "127.0.0.1",
+        envvar="WAKESMITH_HOST",
+        help="0.0.0.0 to use it from other devices on your LAN",
+    ),
+    port: int = typer.Option(8765, envvar="WAKESMITH_PORT"),
     cpu: bool = typer.Option(False, "--cpu", help=CPU_HELP),
     https: bool = typer.Option(
         False,
-        "--https",
+        "--https/--http",
+        envvar="WAKESMITH_HTTPS",
         help="serve over HTTPS (self-signed): browsers only allow the microphone "
         "on localhost or HTTPS, so use this to record takes from another device",
     ),

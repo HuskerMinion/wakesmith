@@ -17,8 +17,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import assets
-
 PYTHONS = ((3, 10), (3, 12))  # what TensorFlow and microWakeWord's dependencies have packages for
 
 
@@ -196,8 +194,15 @@ def torch_sees(accel: str) -> bool:
     return r.stdout.strip().endswith("True")
 
 
-def install_microwakeword(*pip_args: str) -> Path:
-    src = assets.home() / "src" / "microWakeWord"
+def _microwakeword_source() -> Path:
+    from . import assets
+
+    return assets.home() / "src" / "microWakeWord"
+
+
+def install_microwakeword(*pip_args: str, src: Path | None = None) -> Path:
+    if src is None:
+        src = _microwakeword_source()
     if not (src / ".git").exists():
         src.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["git", "clone", "-q", MWW_REPO, str(src)], check=True)
@@ -209,7 +214,7 @@ def install_microwakeword(*pip_args: str) -> Path:
 def refresh_microwakeword() -> None:
     """After an update: follow the pinned commit if this version pins another one. Nothing to do
     without a clone (setup hasn't run), and nothing is reinstalled when the pin is unchanged."""
-    src = assets.home() / "src" / "microWakeWord"
+    src = _microwakeword_source()
     if not (src / ".git").exists():
         return
     head = subprocess.run(

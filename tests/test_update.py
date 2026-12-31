@@ -604,7 +604,7 @@ def test_installs_run_outside_the_servers_process_group(monkeypatch, tmp_path):
     assert got["stderr"] not in (None, subprocess.PIPE)
 
 
-def _serve(monkeypatch, run):
+def _serve(monkeypatch, run, *args):
     """wakesmith serve with uvicorn replaced by `run`; returns what happened."""
     import uvicorn
     from typer.testing import CliRunner
@@ -626,7 +626,26 @@ def _serve(monkeypatch, run):
     monkeypatch.setattr(uvicorn, "Config", lambda app, **k: type("C", (), {"app": app}))
     restarted = []
     monkeypatch.setattr(update, "restart", lambda: restarted.append(True))
-    return CliRunner().invoke(app, ["serve", "--port", "1"]), restarted
+    return CliRunner().invoke(app, ["serve", *args]), restarted
+
+
+def test_serve_uses_environment_defaults(monkeypatch, tmp_path):
+    from wakesmith import tls
+
+    monkeypatch.setenv("WAKESMITH_HOME", str(tmp_path))
+    monkeypatch.setenv("WAKESMITH_HOST", "0.0.0.0")
+    monkeypatch.setenv("WAKESMITH_PORT", "9876")
+    monkeypatch.setenv("WAKESMITH_HTTPS", "1")
+    monkeypatch.setattr(tls, "certificate", lambda: ("cert.pem", "key.pem"))
+    result, _ = _serve(monkeypatch, lambda server: None)
+    assert result.exit_code == 0, result.output
+    assert "https://0.0.0.0:9876/" in result.output
+
+    result, _ = _serve(
+        monkeypatch, lambda server: None, "--host", "localhost", "--port", "9877", "--http"
+    )
+    assert result.exit_code == 0, result.output
+    assert "http://localhost:9877/" in result.output
 
 
 def test_serve_restarts_after_an_update_and_quietly(monkeypatch, tmp_path):
@@ -641,7 +660,7 @@ def test_serve_restarts_after_an_update_and_quietly(monkeypatch, tmp_path):
         assert server.should_exit and log.level == logging.CRITICAL
 
     try:
-        r, restarted = _serve(monkeypatch, run)
+        r, restarted = _serve(monkeypatch, run, "--port", "1")
     finally:
         log.setLevel(level)
     assert r.exit_code == 0 and restarted, r.output
@@ -654,7 +673,7 @@ def test_ctrl_c_during_a_restart_stops_the_server(monkeypatch, tmp_path):
         server.app.state.updater.restarting = True
         raise KeyboardInterrupt
 
-    r, restarted = _serve(monkeypatch, run)
+    r, restarted = _serve(monkeypatch, run, "--port", "1")
     assert r.exit_code == 0 and not restarted
 
 

@@ -39,10 +39,18 @@ FROM build-base AS dependencies
 # Resolve microWakeWord and WakeSmith together, keeping their transitive Numba
 # and enum backport dependencies compatible with Python 3.12.
 COPY --from=requirements /requirements.txt ./
-COPY src/wakesmith/setup_env.py src/wakesmith/assets.py ./wakesmith/
-RUN --mount=type=cache,target=/root/.cache/uv \
-    WAKESMITH_HOME=/opt/wakesmith-deps \
-    python -c 'from wakesmith.setup_env import install_microwakeword; install_microwakeword("-r", "requirements.txt", "numba>=0.61", "backports-strenum<1.3")'
+COPY src/wakesmith/setup_env.py ./wakesmith/
+RUN --mount=type=cache,target=/root/.cache/uv <<'SH'
+python - <<'PYTHON'
+from pathlib import Path
+from wakesmith.setup_env import install_microwakeword
+
+install_microwakeword(
+    "-r", "requirements.txt", "numba>=0.61", "backports-strenum<1.3",
+    src=Path("/opt/microWakeWord"),
+)
+PYTHON
+SH
 
 FROM dependencies AS torch
 ARG WAKESMITH_ACCEL
@@ -55,7 +63,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     python -c 'import sys; from wakesmith.setup_env import install_torch; install_torch(sys.argv[1])' "${WAKESMITH_ACCEL}" \
     && uv pip check
 
-FROM dependencies AS package
+FROM build-base AS package
 COPY pyproject.toml README.md LICENSE THIRD_PARTY_NOTICES.md ./
 COPY src/ ./src/
 RUN --mount=type=cache,target=/root/.cache/uv \
@@ -75,7 +83,7 @@ RUN apt-get update \
 COPY --from=dependencies /opt/python /opt/python
 COPY --from=torch /opt/wakesmith/venv /opt/wakesmith/venv
 # The editable install needs the checkout at the same path in the final image.
-COPY --from=dependencies /opt/wakesmith-deps /opt/wakesmith-deps
+COPY --from=dependencies /opt/microWakeWord /opt/microWakeWord
 
 RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
     --mount=from=package,source=/wheel,target=/wheel \
@@ -84,6 +92,8 @@ RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
 
 ENV PATH="/opt/wakesmith/venv/bin:${PATH}" \
     PYTHONUNBUFFERED=1 \
+    WAKESMITH_HOST=0.0.0.0 \
+    WAKESMITH_PORT=8765 \
     WAKESMITH_CONTAINER=1 \
     WAKESMITH_HOME=/data \
     HF_HOME=/data/huggingface \
@@ -92,6 +102,6 @@ USER wakesmith
 WORKDIR /data
 EXPOSE 8765
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s \
-    CMD ["python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8765), timeout=3).close()"]
+    CMD ["python", "-c", "import os, socket; host = os.environ['WAKESMITH_HOST']; port = int(os.environ['WAKESMITH_PORT']); socket.create_connection(('127.0.0.1' if host == '0.0.0.0' else host, port), timeout=3).close()"]
 ENTRYPOINT ["wakesmith"]
-CMD ["serve", "--host", "0.0.0.0"]
+CMD ["serve"]
