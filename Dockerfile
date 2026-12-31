@@ -11,17 +11,17 @@ FROM os-xpu-amd64 AS os-xpu
 
 FROM os-cpu AS build-base
 COPY --from=uv /uv /usr/local/bin/uv
-ENV PATH="/opt/venv/bin:${PATH}" \
+ENV PATH="/opt/wakesmith/venv/bin:${PATH}" \
     UV_LINK_MODE=copy \
     UV_PYTHON_INSTALL_DIR=/opt/python \
-    VIRTUAL_ENV=/opt/venv
+    VIRTUAL_ENV=/opt/wakesmith/venv
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential ca-certificates git \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv venv --managed-python --python 3.12 /opt/venv
+    uv venv --managed-python --python 3.12 /opt/wakesmith/venv
 
 # A version bump should leave the dependency layers cached.
 FROM build-base AS requirements
@@ -73,16 +73,16 @@ RUN apt-get update \
     && install -d -o wakesmith -g wakesmith /data
 
 COPY --from=dependencies /opt/python /opt/python
-COPY --from=torch /opt/venv /opt/venv
+COPY --from=torch /opt/wakesmith/venv /opt/wakesmith/venv
 # The editable install needs the checkout at the same path in the final image.
 COPY --from=dependencies /opt/wakesmith-deps /opt/wakesmith-deps
 
 RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
     --mount=from=package,source=/wheel,target=/wheel \
-    uv pip install --python /opt/venv/bin/python --link-mode copy --offline --no-deps /wheel/*.whl \
-    && uv pip check --python /opt/venv/bin/python
+    uv pip install --python /opt/wakesmith/venv/bin/python --link-mode copy --offline --no-deps /wheel/*.whl \
+    && uv pip check --python /opt/wakesmith/venv/bin/python
 
-ENV PATH="/opt/venv/bin:${PATH}" \
+ENV PATH="/opt/wakesmith/venv/bin:${PATH}" \
     PYTHONUNBUFFERED=1 \
     WAKESMITH_CONTAINER=1 \
     WAKESMITH_HOME=/data \
