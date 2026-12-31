@@ -65,15 +65,11 @@ wakesmith serve                         # then open http://localhost:8765/
 
 ### Docker
 
-The release workflow publishes versioned images to GitHub Container Registry. Append the suffix
-for your backend to the release tag, for example `ghcr.io/huskerminion/wakesmith:vX.Y.Z-cpu`.
-The suffixes are `-cpu` (x86-64 and ARM64), `-cuda128`, `-xpu`, and `-rocm72` (experimental).
-The ROCm image is available for releases where its build succeeds.
+Release images use tags such as `ghcr.io/huskerminion/wakesmith:vX.Y.Z-cpu`. The suffixes are
+`-cpu` (x86-64 and ARM64), `-cuda128`, `-xpu`, and `-rocm72` (experimental, when the build passes).
+Substitute a release image in the `docker run` commands below or build locally with BuildKit.
 
-Use the registry image in place of the local tag in the `docker run` commands below, or build
-from a checkout with Docker BuildKit.
-The GPU examples use Linux on x86-64. For Apple GPU acceleration, use the native macOS
-installation above.
+The GPU examples use x86-64 Linux. For Apple GPU acceleration, use the native install above.
 
 **CPU (x86-64 or ARM64)**
 
@@ -120,19 +116,22 @@ docker run -d --init --shm-size=1g --name wakesmith --device /dev/kfd --device /
 
 **Docker Compose**
 
-Use [compose.example.yaml](compose.example.yaml) with a local CPU build or set
-`WAKESMITH_IMAGE` to a release image.
+Build the CPU image above or set `WAKESMITH_IMAGE` to a release image for
+[compose.example.yaml](compose.example.yaml).
 
 ```bash
 docker compose -f compose.example.yaml up -d
 docker compose -f compose.example.yaml logs wakesmith
 ```
 
-Both examples give training workers 1 GiB of shared memory. For NVIDIA in Compose 2.30 or
-later, add `gpus: all` to the `wakesmith` service and select the CUDA image. For Intel, add
-`devices: ["/dev/dri"]` and list the render node's numeric group ID under `group_add`. For
-AMD, add `devices: ["/dev/kfd", "/dev/dri"]` and list both the KFD and render group IDs.
-The `stat` commands above show how to get those IDs on the host.
+The examples give training workers 1 GiB of shared memory. For GPU access, select the image for
+your card and add these settings to the `wakesmith` service.
+
+- NVIDIA (Compose 2.30 or later). Set `gpus: all`.
+- Intel. Set `devices: ["/dev/dri"]` and put the render node's group ID in `group_add`.
+- AMD. Set `devices: ["/dev/kfd", "/dev/dri"]` and put both group IDs in `group_add`.
+
+Get the numeric group IDs with the `stat` commands above.
 
 **Startup settings**
 
@@ -153,16 +152,15 @@ Run `docker logs wakesmith` and open the printed URL with `localhost` in place o
 Use the published host port and keep the `?token=…` part. Check the accelerator with
 `docker exec wakesmith wakesmith doctor` or `docker compose -f compose.example.yaml exec wakesmith wakesmith doctor`.
 
-Each image already includes its Python packages. Download the training assets (about 25 GB) once
-with `docker exec wakesmith wakesmith download`. The named volume keeps the assets, projects,
-model caches and UI token. To update or switch backends, rebuild the desired image and replace
-the container using the same volume.
+Download the training assets once (about 25 GB) with `docker exec wakesmith wakesmith download`.
+To update or switch backends, pull or rebuild the image and recreate the container with the same
+volume. It holds the assets, projects, model caches, and UI token.
 
-The first GPU build can download several gigabytes of Python packages. BuildKit reuses the
-dependency layers after application code changes and caches Python downloads when a dependency
-layer needs to run again. Release builds import a registry cache for each backend, so a version
-bump with identical dependencies can reuse the install layers on a fresh CI runner. On first
-publication, a maintainer can [make the GHCR package public](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility#configuring-visibility-of-a-package)
+The first GPU build can download several gigabytes of wheels. Source edits and version bumps
+reuse the dependency layers. BuildKit caches the wheels if the install runs again, and release
+builds keep a registry cache per backend.
+
+On first publication, a maintainer can [make the GHCR package public](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility#configuring-visibility-of-a-package)
 to allow anonymous pulls.
 
 ### Updating

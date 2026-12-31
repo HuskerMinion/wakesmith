@@ -23,25 +23,21 @@ WORKDIR /build
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv venv --managed-python --python 3.12 /opt/wakesmith/venv
 
-# A version bump should leave the dependency layers cached.
+# Cache by dependency list, even when the project version changes.
 FROM build-base AS requirements
-RUN --mount=type=bind,source=pyproject.toml,target=/build/pyproject.toml <<'SH'
-python - <<'PYTHON'
+RUN --mount=type=bind,source=pyproject.toml,target=/build/pyproject.toml python - <<'PYTHON'
 import tomllib
 from pathlib import Path
 
 project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
 Path("/requirements.txt").write_text("\n".join(project["dependencies"]) + "\n")
 PYTHON
-SH
 
 FROM build-base AS dependencies
-# Resolve microWakeWord and WakeSmith together, keeping their transitive Numba
-# and enum backport dependencies compatible with Python 3.12.
+# These bounds keep the microWakeWord dependencies compatible with Python 3.12.
 COPY --from=requirements /requirements.txt ./
 COPY src/wakesmith/setup_env.py ./wakesmith/
-RUN --mount=type=cache,target=/root/.cache/uv <<'SH'
-python - <<'PYTHON'
+RUN --mount=type=cache,target=/root/.cache/uv python - <<'PYTHON'
 from pathlib import Path
 from wakesmith.setup_env import install_microwakeword
 
@@ -50,7 +46,6 @@ install_microwakeword(
     src=Path("/opt/microWakeWord"),
 )
 PYTHON
-SH
 
 FROM dependencies AS torch
 ARG WAKESMITH_ACCEL
@@ -58,7 +53,6 @@ ARG TARGETARCH
 RUN if [ "$WAKESMITH_ACCEL" != cpu ] && [ "$TARGETARCH" != amd64 ]; then \
         echo "GPU images require --platform linux/amd64" >&2; exit 1; \
     fi
-# Choose the wheel at build time. The host GPU only needs to be visible at runtime.
 RUN --mount=type=cache,target=/root/.cache/uv \
     python -c 'import sys; from wakesmith.setup_env import install_torch; install_torch(sys.argv[1])' "${WAKESMITH_ACCEL}" \
     && uv pip check
@@ -102,6 +96,9 @@ USER wakesmith
 WORKDIR /data
 EXPOSE 8765
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s \
-    CMD ["python", "-c", "import os, socket; host = os.environ['WAKESMITH_HOST']; port = int(os.environ['WAKESMITH_PORT']); socket.create_connection(('127.0.0.1' if host == '0.0.0.0' else host, port), timeout=3).close()"]
+    CMD exec python -c 'import os, socket; \
+        host = os.environ["WAKESMITH_HOST"]; \
+        port = int(os.environ["WAKESMITH_PORT"]); \
+        socket.create_connection(("127.0.0.1" if host == "0.0.0.0" else host, port), timeout=3).close()'
 ENTRYPOINT ["wakesmith"]
 CMD ["serve"]

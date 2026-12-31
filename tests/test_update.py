@@ -660,7 +660,7 @@ def test_serve_restarts_after_an_update_and_quietly(monkeypatch, tmp_path):
         assert server.should_exit and log.level == logging.CRITICAL
 
     try:
-        r, restarted = _serve(monkeypatch, run, "--port", "1")
+        r, restarted = _serve(monkeypatch, run)
     finally:
         log.setLevel(level)
     assert r.exit_code == 0 and restarted, r.output
@@ -673,7 +673,7 @@ def test_ctrl_c_during_a_restart_stops_the_server(monkeypatch, tmp_path):
         server.app.state.updater.restarting = True
         raise KeyboardInterrupt
 
-    r, restarted = _serve(monkeypatch, run, "--port", "1")
+    r, restarted = _serve(monkeypatch, run)
     assert r.exit_code == 0 and not restarted
 
 

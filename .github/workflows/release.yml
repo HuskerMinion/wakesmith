@@ -1,4 +1,4 @@
-# A version tag releases the checked wheel and publishes the container variants.
+# Publish the wheel and Docker images for version tags.
 name: release
 
 on:
