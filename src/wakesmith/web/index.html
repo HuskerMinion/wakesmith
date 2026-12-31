@@ -539,6 +539,7 @@ function drawUpdate(u) {
   const el = $("#upd");
   if (!el) return;
   const j = u.job, head = `<h2 id="h-upd">wakesmith ${esc(u.version)}</h2>`;
+  if (u.container) { el.innerHTML = `${head}<p class="hint" style="margin:0">Update the Docker image and recreate the container.</p>`; return; }
   if (u.source) { el.innerHTML = `${head}<p class="hint" style="margin:0">Running from a source folder: update it with git.</p>`; return; }
   const when = u.checked ? new Date(u.checked * 1000).toLocaleString() : "";
   const line = UP_STAGE[j.stage] ? `<p style="margin:0;color:var(--soft)" role="status">Updating to ${esc(j.target)}: ${esc(UP_STAGE[j.stage])}… The page comes back by itself.</p>`

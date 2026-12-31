@@ -112,6 +112,16 @@ def test_this_checkout_counts_as_a_source_install_and_never_contacts_github(monk
     assert r.status_code == 409 and "git" in r.json()["detail"]
 
 
+def test_container_updates_use_a_new_image(monkeypatch, net, client):
+    monkeypatch.setenv("WAKESMITH_CONTAINER", "1")
+    status = client.post("/api/update/check").json()
+    assert status["container"] and not status["available"]
+    response = client.post("/api/update", json={"version": NEW})
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Update the Docker image and recreate the container."
+    assert not net.urls
+
+
 def test_a_newer_release_is_offered_and_checked_only_when_due(net, client):
     u = client.get("/api/update").json()
     assert u["available"] and u["latest"]["version"] == NEW and u["version"] == OLD

@@ -63,6 +63,77 @@ wakesmith setup                         # right PyTorch for your GPU; downloads 
 wakesmith serve                         # then open http://localhost:8765/
 ```
 
+### Docker
+
+The release workflow publishes versioned images to GitHub Container Registry. Append the suffix
+for your backend to the release tag, for example `ghcr.io/huskerminion/wakesmith:vX.Y.Z-cpu`.
+The suffixes are `-cpu` (x86-64 and ARM64), `-cuda128`, `-xpu`, and `-rocm72` (experimental).
+The ROCm image is available for releases where its build succeeds.
+
+Use the registry image in place of the local tag in the `docker run` commands below, or build
+from a checkout with Docker BuildKit.
+The GPU examples use Linux on x86-64. For Apple GPU acceleration, use the native macOS
+installation above.
+
+**CPU (x86-64 or ARM64)**
+
+```bash
+docker build -t wakesmith:cpu .
+docker run -d --init --name wakesmith -p 127.0.0.1:8765:8765 \
+  -v wakesmith-data:/data wakesmith:cpu
+```
+
+**NVIDIA (CUDA 12.8)**
+
+Install a compatible NVIDIA driver and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) on the Docker host.
+
+```bash
+docker build --build-arg WAKESMITH_ACCEL=cuda -t wakesmith:cuda .
+docker run -d --init --name wakesmith --gpus all -p 127.0.0.1:8765:8765 \
+  -v wakesmith-data:/data wakesmith:cuda
+```
+
+**Intel Arc (XPU)**
+
+Install the [Intel GPU driver](https://docs.pytorch.org/docs/stable/notes/get_start_xpu.html) on
+the host. The image includes Intel's userspace compute runtime. Use your GPU's render node in
+place of `renderD128` if it differs.
+
+```bash
+docker build --build-arg WAKESMITH_ACCEL=xpu -t wakesmith:xpu .
+docker run -d --init --name wakesmith --device /dev/dri \
+  --group-add "$(stat -c %g /dev/dri/renderD128)" -p 127.0.0.1:8765:8765 \
+  -v wakesmith-data:/data wakesmith:xpu
+```
+
+**AMD (ROCm 7.2, experimental)**
+
+Use a [ROCm-compatible host and driver](https://rocm.docs.amd.com/projects/install-on-linux/en/docs-7.2.1/how-to/docker.html).
+Adjust `renderD128` to match your GPU if needed.
+
+```bash
+docker build --build-arg WAKESMITH_ACCEL=rocm -t wakesmith:rocm .
+docker run -d --init --name wakesmith --device /dev/kfd --device /dev/dri \
+  --group-add "$(stat -c %g /dev/kfd)" --group-add "$(stat -c %g /dev/dri/renderD128)" \
+  -p 127.0.0.1:8765:8765 -v wakesmith-data:/data wakesmith:rocm
+```
+
+Run `docker logs wakesmith` and open the printed URL with `localhost` in place of `0.0.0.0`.
+Keep the `?token=…` part of the URL. Docker publishes the UI on the host's loopback interface.
+Run `docker exec wakesmith wakesmith doctor` to check which hardware WakeSmith will use.
+
+Each image already includes its Python packages. Download the training assets (about 25 GB) once
+with `docker exec wakesmith wakesmith download`. The named volume keeps the assets, projects,
+model caches and UI token. To update or switch backends, rebuild the desired image and replace
+the container using the same volume.
+
+The first GPU build can download several gigabytes of Python packages. BuildKit reuses the
+dependency layers after application code changes and caches Python downloads when a dependency
+layer needs to run again. Release builds import a registry cache for each backend, so a version
+bump with identical dependencies can reuse the install layers on a fresh CI runner. On first
+publication, a maintainer can [make the GHCR package public](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility#configuring-visibility-of-a-package)
+to allow anonymous pulls.
+
 ### Updating
 
 When a new version is out, press **Update** on the Hardware page. wakesmith downloads the wheel from

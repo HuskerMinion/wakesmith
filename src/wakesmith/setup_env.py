@@ -196,13 +196,13 @@ def torch_sees(accel: str) -> bool:
     return r.stdout.strip().endswith("True")
 
 
-def install_microwakeword() -> Path:
+def install_microwakeword(*pip_args: str) -> Path:
     src = assets.home() / "src" / "microWakeWord"
     if not (src / ".git").exists():
         src.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["git", "clone", "-q", MWW_REPO, str(src)], check=True)
     subprocess.run(["git", "-C", str(src), "checkout", "-q", MWW_COMMIT], check=True)
-    _pip("-e", str(src))
+    _pip("-e", str(src), *pip_args)
     return src
 
 
