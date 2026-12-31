@@ -1,6 +1,6 @@
 services:
   wakesmith:
-    image: ${WAKESMITH_IMAGE:-wakesmith:cpu}
+    image: ghcr.io/huskerminion/wakesmith:vX.Y.Z-cpu
     init: true
     shm_size: 1g
     ports:

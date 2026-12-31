@@ -116,8 +116,8 @@ docker run -d --init --shm-size=1g --name wakesmith --device /dev/kfd --device /
 
 **Docker Compose**
 
-Build the CPU image above or set `WAKESMITH_IMAGE` to a release image for
-[compose.example.yaml](compose.example.yaml).
+Replace `vX.Y.Z` in [compose.example.yaml](compose.example.yaml) with the release tag.
+For a local CPU build, set `image` to `wakesmith:cpu`.
 
 ```bash
 docker compose -f compose.example.yaml up -d
