@@ -75,7 +75,7 @@ The GPU examples use x86-64 Linux. For Apple GPU acceleration, use the native in
 
 ```bash
 docker build -t wakesmith:cpu .
-docker run -d --init --shm-size=1g --name wakesmith -p 127.0.0.1:8765:8765 \
+docker run -d --init --shm-size=1g --name wakesmith -p 8765:8765 \
   -v wakesmith-data:/data wakesmith:cpu
 ```
 
@@ -85,7 +85,7 @@ Install a compatible NVIDIA driver and the [NVIDIA Container Toolkit](https://do
 
 ```bash
 docker build --build-arg WAKESMITH_ACCEL=cuda -t wakesmith:cuda .
-docker run -d --init --shm-size=1g --name wakesmith --gpus=all -p 127.0.0.1:8765:8765 \
+docker run -d --init --shm-size=1g --name wakesmith --gpus=all -p 8765:8765 \
   -v wakesmith-data:/data wakesmith:cuda
 ```
 
@@ -98,7 +98,7 @@ place of `renderD128` if it differs.
 ```bash
 docker build --build-arg WAKESMITH_ACCEL=xpu -t wakesmith:xpu .
 docker run -d --init --shm-size=1g --name wakesmith --device /dev/dri \
-  --group-add "$(stat -c %g /dev/dri/renderD128)" -p 127.0.0.1:8765:8765 \
+  --group-add "$(stat -c %g /dev/dri/renderD128)" -p 8765:8765 \
   -v wakesmith-data:/data wakesmith:xpu
 ```
 
@@ -111,7 +111,7 @@ Adjust `renderD128` to match your GPU if needed.
 docker build --build-arg WAKESMITH_ACCEL=rocm -t wakesmith:rocm .
 docker run -d --init --shm-size=1g --name wakesmith --device /dev/kfd --device /dev/dri \
   --group-add "$(stat -c %g /dev/kfd)" --group-add "$(stat -c %g /dev/dri/renderD128)" \
-  -p 127.0.0.1:8765:8765 -v wakesmith-data:/data wakesmith:rocm
+  -p 8765:8765 -v wakesmith-data:/data wakesmith:rocm
 ```
 
 **Docker Compose**
@@ -144,9 +144,8 @@ Set these with `docker run -e NAME=value` or in the Compose project's `.env` fil
 | `WAKESMITH_HTTPS` | `0` | Set to `1` to serve HTTPS with a self-signed certificate |
 | `WAKESMITH_CPU` | `0` | Set to `1` to force CPU even in a GPU image |
 
-Compose publishes to `127.0.0.1:8765` by default. Set `WAKESMITH_HOST_PORT` to change the
-published port or `WAKESMITH_BIND_IP` to publish on a LAN interface. With `docker run`,
-set the same addresses and ports in `-p HOST_IP:HOST_PORT:WAKESMITH_PORT`.
+Compose publishes port `8765` on all host interfaces. Set `WAKESMITH_HOST_PORT` to change
+the published port. With `docker run`, use `-p HOST_PORT:CONTAINER_PORT`.
 
 Run `docker logs wakesmith` and open the printed URL with `localhost` in place of `0.0.0.0`.
 Use the published host port and keep the `?token=…` part. Check the accelerator with
