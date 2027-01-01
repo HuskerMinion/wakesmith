@@ -5,8 +5,7 @@ FROM ghcr.io/astral-sh/uv:0.11.16 AS uv
 
 FROM ubuntu:24.04 AS os-cpu
 FROM os-cpu AS os-cuda
-FROM os-cpu AS os-rocm
-FROM --platform=linux/amd64 intel/compute-runtime:26.31.39395.13-runtime-ubuntu24.04 AS os-xpu-amd64
+FROM --platform=linux/amd64 intel/compute-runtime:26.35.39758.21-runtime-ubuntu24.04 AS os-xpu-amd64
 FROM os-xpu-amd64 AS os-xpu
 
 FROM os-cpu AS build-base
@@ -34,7 +33,8 @@ Path("/requirements.txt").write_text("\n".join(project["dependencies"]) + "\n")
 PYTHON
 
 FROM build-base AS dependencies
-# These bounds keep the microWakeWord dependencies compatible with Python 3.12.
+# Numba 0.53.1 pulls llvmlite 0.36.0, which cannot build on Python 3.12.
+# backports-strenum 1.3.1 fails uv pip check on Python 3.12.
 COPY --from=requirements /requirements.txt ./
 COPY src/wakesmith/setup_env.py ./wakesmith/
 RUN --mount=type=cache,target=/root/.cache/uv python - <<'PYTHON'
@@ -69,7 +69,7 @@ LABEL org.opencontainers.image.source="https://github.com/HuskerMinion/wakesmith
 USER root
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates espeak-ng git libdrm-amdgpu1 libgomp1 libnuma1 libsndfile1 openssl \
+        ca-certificates espeak-ng git libgomp1 libnuma1 libsndfile1 openssl \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 wakesmith \
     && install -d -o wakesmith -g wakesmith /data

@@ -66,7 +66,7 @@ wakesmith serve                         # then open http://localhost:8765/
 ### Docker
 
 Release images use tags such as `ghcr.io/huskerminion/wakesmith:vX.Y.Z-cpu`. The suffixes are
-`-cpu` (x86-64 and ARM64), `-cuda128`, `-xpu`, and `-rocm72` (experimental, when the build passes).
+`-cpu` (x86-64 and ARM64), `-cuda128`, and `-xpu`.
 Substitute a release image in the `docker run` commands below or build locally with BuildKit.
 
 The GPU examples use x86-64 Linux. For Apple GPU acceleration, use the native install above.
@@ -75,7 +75,7 @@ The GPU examples use x86-64 Linux. For Apple GPU acceleration, use the native in
 
 ```bash
 docker build -t wakesmith:cpu .
-docker run -d --init --shm-size=1g --name wakesmith -p 8765:8765 \
+docker run -d --init --shm-size=1g --name wakesmith -p 127.0.0.1:8765:8765 \
   -v wakesmith-data:/data wakesmith:cpu
 ```
 
@@ -85,7 +85,7 @@ Install a compatible NVIDIA driver and the [NVIDIA Container Toolkit](https://do
 
 ```bash
 docker build --build-arg WAKESMITH_ACCEL=cuda -t wakesmith:cuda .
-docker run -d --init --shm-size=1g --name wakesmith --gpus=all -p 8765:8765 \
+docker run -d --init --shm-size=1g --name wakesmith --gpus=all -p 127.0.0.1:8765:8765 \
   -v wakesmith-data:/data wakesmith:cuda
 ```
 
@@ -98,20 +98,8 @@ place of `renderD128` if it differs.
 ```bash
 docker build --build-arg WAKESMITH_ACCEL=xpu -t wakesmith:xpu .
 docker run -d --init --shm-size=1g --name wakesmith --device /dev/dri \
-  --group-add "$(stat -c %g /dev/dri/renderD128)" -p 8765:8765 \
+  --group-add "$(stat -c %g /dev/dri/renderD128)" -p 127.0.0.1:8765:8765 \
   -v wakesmith-data:/data wakesmith:xpu
-```
-
-**AMD (ROCm 7.2, experimental)**
-
-Use a [ROCm-compatible host and driver](https://rocm.docs.amd.com/projects/install-on-linux/en/docs-7.2.1/how-to/docker.html).
-Adjust `renderD128` to match your GPU if needed.
-
-```bash
-docker build --build-arg WAKESMITH_ACCEL=rocm -t wakesmith:rocm .
-docker run -d --init --shm-size=1g --name wakesmith --device /dev/kfd --device /dev/dri \
-  --group-add "$(stat -c %g /dev/kfd)" --group-add "$(stat -c %g /dev/dri/renderD128)" \
-  -p 8765:8765 -v wakesmith-data:/data wakesmith:rocm
 ```
 
 **Docker Compose**
@@ -129,9 +117,8 @@ your card and add these settings to the `wakesmith` service.
 
 - NVIDIA (Compose 2.30 or later). Set `gpus: all`.
 - Intel. Set `devices: ["/dev/dri"]` and put the render node's group ID in `group_add`.
-- AMD. Set `devices: ["/dev/kfd", "/dev/dri"]` and put both group IDs in `group_add`.
 
-Get the numeric group IDs with the `stat` commands above.
+Get the numeric group ID with the `stat` command above.
 
 **Startup settings**
 
@@ -144,8 +131,10 @@ Set these with `docker run -e NAME=value` or in the Compose project's `.env` fil
 | `WAKESMITH_HTTPS` | `0` | Set to `1` to serve HTTPS with a self-signed certificate |
 | `WAKESMITH_CPU` | `0` | Set to `1` to force CPU even in a GPU image |
 
-Compose publishes port `8765` on all host interfaces. Set `WAKESMITH_HOST_PORT` to change
-the published port. With `docker run`, use `-p HOST_PORT:CONTAINER_PORT`.
+Set `WAKESMITH_HOST_PORT` to change the published port in Compose.
+
+For LAN access, replace `127.0.0.1` in the port mapping with the Docker host's LAN IP and
+set `WAKESMITH_HTTPS=1`. Open the HTTPS link using that LAN IP and keep the access token.
 
 Run `docker logs wakesmith` and open the printed URL with `localhost` in place of `0.0.0.0`.
 Use the published host port and keep the `?token=…` part. Check the accelerator with

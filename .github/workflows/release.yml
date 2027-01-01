@@ -50,7 +50,6 @@ jobs:
     needs: wheel
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    continue-on-error: ${{ matrix.accel == 'rocm' }}
     permissions:
       contents: read
       packages: write
@@ -66,9 +65,6 @@ jobs:
             platforms: linux/amd64
           - variant: xpu
             accel: xpu
-            platforms: linux/amd64
-          - variant: rocm72
-            accel: rocm
             platforms: linux/amd64
     steps:
       - uses: actions/checkout@v4
