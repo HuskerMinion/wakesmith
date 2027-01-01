@@ -63,6 +63,94 @@ wakesmith setup                         # right PyTorch for your GPU; downloads 
 wakesmith serve                         # then open http://localhost:8765/
 ```
 
+### Docker
+
+Release images use tags such as `ghcr.io/huskerminion/wakesmith:vX.Y.Z-cpu`. The suffixes are
+`-cpu` (x86-64 and ARM64), `-cuda128`, and `-xpu`.
+Substitute a release image in the `docker run` commands below or build locally with BuildKit.
+
+The GPU examples use x86-64 Linux. For Apple GPU acceleration, use the native install above.
+
+**CPU (x86-64 or ARM64)**
+
+```bash
+docker build -t wakesmith:cpu .
+docker run -d --init --shm-size=1g --name wakesmith -p 127.0.0.1:8765:8765 \
+  -v wakesmith-data:/data wakesmith:cpu
+```
+
+**NVIDIA (CUDA 12.8)**
+
+Install a compatible NVIDIA driver and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) on the Docker host.
+
+```bash
+docker build --build-arg WAKESMITH_ACCEL=cuda -t wakesmith:cuda .
+docker run -d --init --shm-size=1g --name wakesmith --gpus=all -p 127.0.0.1:8765:8765 \
+  -v wakesmith-data:/data wakesmith:cuda
+```
+
+**Intel Arc (XPU)**
+
+Install the [Intel GPU driver](https://docs.pytorch.org/docs/stable/notes/get_start_xpu.html) on
+the host. The image includes Intel's userspace compute runtime. Use your GPU's render node in
+place of `renderD128` if it differs.
+
+```bash
+docker build --build-arg WAKESMITH_ACCEL=xpu -t wakesmith:xpu .
+docker run -d --init --shm-size=1g --name wakesmith --device /dev/dri \
+  --group-add "$(stat -c %g /dev/dri/renderD128)" -p 127.0.0.1:8765:8765 \
+  -v wakesmith-data:/data wakesmith:xpu
+```
+
+**Docker Compose**
+
+Replace `vX.Y.Z` in [compose.example.yaml](compose.example.yaml) with the release tag.
+For a local CPU build, set `image` to `wakesmith:cpu`.
+
+```bash
+docker compose -f compose.example.yaml up -d
+docker compose -f compose.example.yaml logs wakesmith
+```
+
+The examples give training workers 1 GiB of shared memory. For GPU access, select the image for
+your card and add these settings to the `wakesmith` service.
+
+- NVIDIA (Compose 2.30 or later). Set `gpus: all`.
+- Intel. Set `devices: ["/dev/dri"]` and put the render node's group ID in `group_add`.
+
+Get the numeric group ID with the `stat` command above.
+
+**Startup settings**
+
+Set these with `docker run -e NAME=value` or in the Compose project's `.env` file.
+
+| Variable | Container default | What it controls |
+|---|---|---|
+| `WAKESMITH_HOST` | `0.0.0.0` | Interface the web server listens on inside the container |
+| `WAKESMITH_PORT` | `8765` | Web server port inside the container |
+| `WAKESMITH_HTTPS` | `0` | Set to `1` to serve HTTPS with a self-signed certificate |
+| `WAKESMITH_CPU` | `0` | Set to `1` to force CPU even in a GPU image |
+
+Set `WAKESMITH_HOST_PORT` to change the published port in Compose.
+
+For LAN access, replace `127.0.0.1` in the port mapping with the Docker host's LAN IP and
+set `WAKESMITH_HTTPS=1`. Open the HTTPS link using that LAN IP and keep the access token.
+
+Run `docker logs wakesmith` and open the printed URL with `localhost` in place of `0.0.0.0`.
+Use the published host port and keep the `?token=…` part. Check the accelerator with
+`docker exec wakesmith wakesmith doctor` or `docker compose -f compose.example.yaml exec wakesmith wakesmith doctor`.
+
+Download the training assets once (about 25 GB) with `docker exec wakesmith wakesmith download`.
+To update or switch backends, pull or rebuild the image and recreate the container with the same
+volume. It holds the assets, projects, model caches, and UI token.
+
+The first GPU build can download several gigabytes of wheels. Source edits and version bumps
+reuse the dependency layers. BuildKit caches the wheels if the install runs again, and release
+builds keep a registry cache per backend.
+
+On first publication, a maintainer can [make the GHCR package public](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility#configuring-visibility-of-a-package)
+to allow anonymous pulls.
+
 ### Updating
 
 When a new version is out, press **Update** on the Hardware page. wakesmith downloads the wheel from

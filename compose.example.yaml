@@ -1,0 +1,17 @@
+services:
+  wakesmith:
+    image: ghcr.io/huskerminion/wakesmith:vX.Y.Z-cpu
+    init: true
+    shm_size: 1g
+    ports:
+      - "127.0.0.1:${WAKESMITH_HOST_PORT:-8765}:${WAKESMITH_PORT:-8765}"
+    environment:
+      WAKESMITH_HOST: "${WAKESMITH_HOST:-0.0.0.0}"
+      WAKESMITH_PORT: "${WAKESMITH_PORT:-8765}"
+      WAKESMITH_HTTPS: "${WAKESMITH_HTTPS:-0}"
+      WAKESMITH_CPU: "${WAKESMITH_CPU:-0}"
+    volumes:
+      - wakesmith-data:/data
+
+volumes:
+  wakesmith-data:

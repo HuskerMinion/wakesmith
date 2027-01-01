@@ -1,4 +1,4 @@
-# A version tag (v0.3.0, ...) builds the wheel, checks it, and attaches it to a GitHub Release.
+# Publish the wheel and Docker images for version tags.
 name: release
 
 on:
@@ -44,3 +44,53 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" dist/*.whl --title "wakesmith ${GITHUB_REF_NAME#v}" --notes-file RELEASE_NOTES.md
+
+  images:
+    name: Container (${{ matrix.variant }})
+    needs: wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: cpu
+            accel: cpu
+            platforms: linux/amd64,linux/arm64
+          - variant: cuda128
+            accel: cuda
+            platforms: linux/amd64
+          - variant: xpu
+            accel: xpu
+            platforms: linux/amd64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set image name
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - name: Set up QEMU
+        if: matrix.accel == 'cpu'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Build and publish
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          platforms: ${{ matrix.platforms }}
+          build-args: WAKESMITH_ACCEL=${{ matrix.accel }}
+          tags: ${{ steps.image.outputs.name }}:${{ github.ref_name }}-${{ matrix.variant }}
+          push: true
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=registry,ref=${{ steps.image.outputs.name }}:buildcache-${{ matrix.variant }}
+          cache-to: type=registry,ref=${{ steps.image.outputs.name }}:buildcache-${{ matrix.variant }},mode=max,ignore-error=true

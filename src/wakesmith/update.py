@@ -6,7 +6,7 @@ fresh environment, taking PyTorch and microWakeWord with it (and the files of th
 installing in place keeps them, so `wakesmith setup` isn't needed. If the new version doesn't import,
 the old one goes back. `wakesmith serve` then replaces itself (same process id, terminal and service).
 
-Only for an installed wheel: a source checkout is updated with git, and never contacts GitHub here.
+Source checkouts and container images are updated outside the web page.
 """
 
 from __future__ import annotations
@@ -58,6 +58,10 @@ def source_install() -> bool:
     """Running from a source tree, or a development version: git's job, not this module's."""
     root = Path(__file__).resolve().parents[2]
     return (root / "pyproject.toml").is_file() or parse(__version__) is None
+
+
+def container_install() -> bool:
+    return os.environ.get("WAKESMITH_CONTAINER") == "1"
 
 
 def _settings_file() -> Path:
@@ -264,7 +268,7 @@ class Updater:
 
     def check(self, force: bool = False) -> None:
         """Ask GitHub for the newest release: on request, or when due and automatic checks are on."""
-        if source_install():
+        if container_install() or source_install():
             return
         with self._check_lock:
             wait = RETRY_S if self.check_error else CHECK_EVERY_S
@@ -278,7 +282,7 @@ class Updater:
                 self.check_error = f"Couldn't check for updates: {e}"
 
     def available(self) -> bool:
-        if source_install() or not self.latest:
+        if container_install() or source_install() or not self.latest:
             return False
         return parse(self.latest["version"]) > parse(__version__)
 
@@ -290,6 +294,7 @@ class Updater:
         return {
             "version": __version__,
             "source": source_install(),
+            "container": container_install(),
             "auto": auto_check(),
             "available": self.available(),
             "latest": {"version": latest["version"], "page": latest["page"]} if latest else None,
@@ -303,6 +308,8 @@ class Updater:
         """Start updating to `version`, the one the person agreed to. ValueError says why not. The job
         is claimed first: from then on the server refuses changes, so nothing starts during the check
         with GitHub, and whatever was underway is waited for in _work."""
+        if container_install():
+            raise ValueError("Update the Docker image and recreate the container.")
         if source_install():
             raise ValueError("This wakesmith runs from a source folder: update it with git.")
         with self._lock:
