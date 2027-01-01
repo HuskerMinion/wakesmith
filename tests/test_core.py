@@ -1080,6 +1080,19 @@ def test_torch_install_finds_uv_off_path_and_says_so_without_uv_or_pip(monkeypat
     assert calls == []
 
 
+def test_microwakeword_install_uses_python_compatibility_bounds(monkeypatch, tmp_path):
+    from wakesmith import setup_env as se
+
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(se.subprocess, "run", lambda *args, **kwargs: None)
+    arguments = []
+    monkeypatch.setattr(se, "_pip", lambda *args: arguments.extend(args))
+
+    assert se.install_microwakeword(src=tmp_path) == tmp_path
+    assert "numba>=0.61" in arguments
+    assert 'backports-strenum<1.3; python_version >= "3.11"' in arguments
+
+
 def test_setup_says_in_one_line_when_microwakeword_cannot_be_installed(monkeypatch):
     from typer.testing import CliRunner
 

@@ -33,18 +33,13 @@ Path("/requirements.txt").write_text("\n".join(project["dependencies"]) + "\n")
 PYTHON
 
 FROM build-base AS dependencies
-# Numba 0.53.1 pulls llvmlite 0.36.0, which cannot build on Python 3.12.
-# backports-strenum 1.3.1 fails uv pip check on Python 3.12.
 COPY --from=requirements /requirements.txt ./
 COPY src/wakesmith/setup_env.py ./wakesmith/
 RUN --mount=type=cache,target=/root/.cache/uv python - <<'PYTHON'
 from pathlib import Path
 from wakesmith.setup_env import install_microwakeword
 
-install_microwakeword(
-    "-r", "requirements.txt", "numba>=0.61", "backports-strenum<1.3",
-    src=Path("/opt/microWakeWord"),
-)
+install_microwakeword("-r", "requirements.txt", src=Path("/opt/microWakeWord"))
 PYTHON
 
 FROM dependencies AS torch

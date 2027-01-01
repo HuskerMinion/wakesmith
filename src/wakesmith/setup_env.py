@@ -207,7 +207,13 @@ def install_microwakeword(*pip_args: str, src: Path | None = None) -> Path:
         src.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["git", "clone", "-q", MWW_REPO, str(src)], check=True)
     subprocess.run(["git", "-C", str(src), "checkout", "-q", MWW_COMMIT], check=True)
-    _pip("-e", str(src), *pip_args)
+    _pip(
+        "-e",
+        str(src),
+        "numba>=0.61",  # older Numba pulls llvmlite releases that cannot build on Python 3.12
+        'backports-strenum<1.3; python_version >= "3.11"',  # 1.3.1 requires Python <3.11
+        *pip_args,
+    )
     return src
 
 
