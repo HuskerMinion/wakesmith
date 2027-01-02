@@ -6,6 +6,8 @@ services:
     ports:
       - "127.0.0.1:${WAKESMITH_HOST_PORT:-8765}:${WAKESMITH_PORT:-8765}"
     environment:
+      PUID: "${PUID:-10001}"
+      PGID: "${PGID:-10001}"
       WAKESMITH_HOST: "${WAKESMITH_HOST:-0.0.0.0}"
       WAKESMITH_PORT: "${WAKESMITH_PORT:-8765}"
       WAKESMITH_HTTPS: "${WAKESMITH_HTTPS:-0}"

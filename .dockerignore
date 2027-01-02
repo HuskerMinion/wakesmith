@@ -3,6 +3,8 @@
 !README.md
 !LICENSE
 !THIRD_PARTY_NOTICES.md
+!docker/
+!docker/wakesmith
 !src/
 !src/**
 **/__pycache__/

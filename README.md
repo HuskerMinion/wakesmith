@@ -126,10 +126,15 @@ Set these with `docker run -e NAME=value` or in the Compose project's `.env` fil
 
 | Variable | Container default | What it controls |
 |---|---|---|
+| `PUID` | `10001` | Numeric user ID for WakeSmith |
+| `PGID` | `10001` | Numeric group ID for WakeSmith |
 | `WAKESMITH_HOST` | `0.0.0.0` | Interface the web server listens on inside the container |
 | `WAKESMITH_PORT` | `8765` | Web server port inside the container |
 | `WAKESMITH_HTTPS` | `0` | Set to `1` to serve HTTPS with a self-signed certificate |
 | `WAKESMITH_CPU` | `0` | Set to `1` to force CPU even in a GPU image |
+
+Set `PUID` and `PGID` to IDs that can read and write the bind mount. A non-root Compose
+`user:` takes precedence. Check the running user's IDs with `docker top wakesmith -eo uid,gid,args`.
 
 Set `WAKESMITH_HOST_PORT` to change the published port in Compose.
 
