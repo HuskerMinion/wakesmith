@@ -3,18 +3,26 @@ set -eu
 
 wakesmith=/opt/wakesmith/venv/bin/wakesmith
 
-if [ "$(id -u)" -ne 0 ]; then
-    exec "$wakesmith" "$@"
+current_uid=$(id -u)
+uid=$current_uid
+if [ "$current_uid" -eq 0 ]; then
+    uid=${PUID:-10001}
+    gid=${PGID:-10001}
+    case "$uid$gid" in
+        *[!0-9]*)
+            echo "PUID and PGID must be numeric" >&2
+            exit 1
+            ;;
+    esac
 fi
 
-uid=${PUID:-10001}
-gid=${PGID:-10001}
-case "$uid$gid" in
-    *[!0-9]*)
-        echo "PUID and PGID must be numeric" >&2
-        exit 1
-        ;;
-esac
+# PyTorch uses getpass.getuser() for cache paths, even for UIDs absent from /etc/passwd.
+username=$(id -nu "$uid" 2>/dev/null) || username=$uid
+export LOGNAME="$username" USER="$username"
+
+if [ "$current_uid" -ne 0 ]; then
+    exec "$wakesmith" "$@"
+fi
 
 # Keep Docker's device groups and drop GID 0 from the supplementary groups.
 groups=
