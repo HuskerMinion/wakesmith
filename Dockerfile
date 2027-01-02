@@ -64,9 +64,10 @@ LABEL org.opencontainers.image.source="https://github.com/HuskerMinion/wakesmith
 USER root
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates espeak-ng git libgomp1 libnuma1 libsndfile1 openssl \
+        ca-certificates espeak-ng git libgomp1 libnuma1 libsndfile1 openssl util-linux \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --create-home --uid 10001 wakesmith \
+    && groupadd --gid 10001 wakesmith \
+    && useradd --uid 10001 --gid wakesmith wakesmith \
     && install -d -o wakesmith -g wakesmith /data
 
 COPY --from=dependencies /opt/python /opt/python
@@ -79,7 +80,10 @@ RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
     uv pip install --python /opt/wakesmith/venv/bin/python --link-mode copy --offline --no-deps /wheel/*.whl \
     && uv pip check --python /opt/wakesmith/venv/bin/python
 
-ENV PATH="/opt/wakesmith/venv/bin:${PATH}" \
+COPY --chmod=0755 docker/wakesmith /usr/local/bin/wakesmith
+
+ENV PATH="/usr/local/bin:/opt/wakesmith/venv/bin:${PATH}" \
+    HOME=/data \
     PYTHONUNBUFFERED=1 \
     WAKESMITH_HOST=0.0.0.0 \
     WAKESMITH_PORT=8765 \
@@ -87,7 +91,6 @@ ENV PATH="/opt/wakesmith/venv/bin:${PATH}" \
     WAKESMITH_HOME=/data \
     HF_HOME=/data/huggingface \
     TORCH_HOME=/data/torch
-USER wakesmith
 WORKDIR /data
 EXPOSE 8765
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s \
@@ -95,5 +98,5 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=30s \
         host = os.environ["WAKESMITH_HOST"]; \
         port = int(os.environ["WAKESMITH_PORT"]); \
         socket.create_connection(("127.0.0.1" if host == "0.0.0.0" else host, port), timeout=3).close()'
-ENTRYPOINT ["wakesmith"]
+ENTRYPOINT ["/usr/local/bin/wakesmith"]
 CMD ["serve"]
